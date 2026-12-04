@@ -16,6 +16,7 @@
 #include <exdisp.h>
 #include <exdispid.h>
 #include <mshtml.h>
+#include <urlmon.h>
 #include <winspool.h>
 #include <string>
 #include <vector>
@@ -41,6 +42,7 @@
 #pragma comment(lib,"oleaut32.lib")
 #pragma comment(lib,"uuid.lib")
 #pragma comment(lib,"advapi32.lib")
+#pragma comment(lib,"urlmon.lib")
 
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
 
@@ -761,6 +763,7 @@ static IConnectionPoint* g_pCP=nullptr;
 static DWORD g_adCookie=0;
 static int g_adTries=0;
 static bool g_adLoaded=false;
+static bool g_adInjected=false;
 
 static const wchar_t* AD_HTML =
   L"<!DOCTYPE html><html><head><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">"
@@ -771,18 +774,19 @@ static const wchar_t* AD_HTML =
   L"</body></html>";
 
 static void SetBrowserFeatures(){
-  HKEY k;
-  if(RegCreateKeyExW(HKEY_CURRENT_USER,
-    L"Software\\Microsoft\\Internet Explorer\\Main\\FeatureControl\\FEATURE_BROWSER_EMULATION",
-    0,nullptr,0,KEY_SET_VALUE,nullptr,&k,nullptr)==ERROR_SUCCESS){
-    DWORD v=11001; RegSetValueExW(k,L"DailyCashEntry.exe",0,REG_DWORD,(const BYTE*)&v,sizeof v);
-    RegCloseKey(k);
-  }
-  if(RegCreateKeyExW(HKEY_CURRENT_USER,
-    L"Software\\Microsoft\\Internet Explorer\\Main\\FeatureControl\\FEATURE_DISABLE_NAVIGATION_SOUNDS",
-    0,nullptr,0,KEY_SET_VALUE,nullptr,&k,nullptr)==ERROR_SUCCESS){
-    DWORD v=1; RegSetValueExW(k,L"DailyCashEntry.exe",0,REG_DWORD,(const BYTE*)&v,sizeof v);
-    RegCloseKey(k);
+  struct FEAT{ const wchar_t* key; DWORD val; };
+  const FEAT feats[]={
+    {L"Software\\Microsoft\\Internet Explorer\\Main\\FeatureControl\\FEATURE_BROWSER_EMULATION",11001},
+    {L"Software\\Microsoft\\Internet Explorer\\Main\\FeatureControl\\FEATURE_DISABLE_NAVIGATION_SOUNDS",1},
+    {L"Software\\Microsoft\\Internet Explorer\\Main\\FeatureControl\\FEATURE_LOCALMACHINE_LOCKDOWN",0},
+    {L"Software\\Microsoft\\Internet Explorer\\Main\\FeatureControl\\FEATURE_RESTRICT_ABOUT_PROTOCOL_IE7",0},
+  };
+  for(auto& f:feats){
+    HKEY k;
+    if(RegCreateKeyExW(HKEY_CURRENT_USER,f.key,0,nullptr,0,KEY_SET_VALUE,nullptr,&k,nullptr)==ERROR_SUCCESS){
+      RegSetValueExW(k,L"DailyCashEntry.exe",0,REG_DWORD,(const BYTE*)&f.val,sizeof f.val);
+      RegCloseKey(k);
+    }
   }
 }
 
@@ -906,6 +910,29 @@ static LRESULT CALLBACK AdHostProc(HWND h,UINT m,WPARAM w,LPARAM l){
   return DefWindowProcW(h,m,w,l);
 }
 
+static bool LoadAdHtml(){
+  if(!g_pOle) return false;
+  IPersistStreamInit* psi=nullptr;
+  if(FAILED(g_pOle->QueryInterface(IID_IPersistStreamInit,(void**)&psi))||!psi) return false;
+  psi->InitNew();
+  std::string html=W2A(AD_HTML);
+  bool ok=false;
+  HGLOBAL mem=GlobalAlloc(GMEM_MOVEABLE,html.size()+1);
+  if(mem){
+    void* p=GlobalLock(mem);
+    if(p){ memcpy(p,html.data(),html.size()); ((char*)p)[html.size()]=0; GlobalUnlock(mem);
+      IStream* stm=nullptr;
+      if(SUCCEEDED(CreateStreamOnHGlobal(mem,TRUE,&stm))&&stm){
+        ok=SUCCEEDED(psi->Load(stm));
+        stm->Release();
+      } else GlobalFree(mem);
+    } else GlobalFree(mem);
+  }
+  psi->Release();
+  if(ok) g_adInjected=true;
+  return ok;
+}
+
 static void InitAd(HWND parent){
   WNDCLASSW wc{}; wc.lpfnWndProc=AdHostProc; wc.hInstance=g_hInst;
   wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.lpszClassName=L"DCEAdHost";
@@ -944,31 +971,38 @@ static void InitAd(HWND parent){
 }
 
 static void AdTick(HWND parent){
-  if(g_adLoaded||!g_pBrowser){ KillTimer(parent,2); return; }
-  if(++g_adTries>25){ KillTimer(parent,2); return; }
+  if(!g_pBrowser){ KillTimer(parent,2); return; }
+  if(++g_adTries>50){ KillTimer(parent,2); return; }
   READYSTATE rs=READYSTATE_UNINITIALIZED;
   g_pBrowser->get_ReadyState(&rs);
   if(rs!=READYSTATE_COMPLETE) return;
+  if(!g_adInjected){ LoadAdHtml(); return; }
   IDispatch* disp=nullptr;
   if(FAILED(g_pBrowser->get_Document(&disp))||!disp) return;
   IHTMLDocument2* doc=nullptr;
   HRESULT hr=disp->QueryInterface(IID_IHTMLDocument2,(void**)&doc);
   disp->Release();
   if(FAILED(hr)||!doc) return;
-  SAFEARRAYBOUND sb{1,0};
-  SAFEARRAY* sa=SafeArrayCreate(VT_BSTR,1,&sb);
-  if(sa){
-    BSTR html=SysAllocString(AD_HTML);
-    LONG idx=0; SafeArrayPutElement(sa,&idx,html);
-    doc->write(sa);
-    doc->close();
-    SysFreeString(html);
-    SafeArrayDestroy(sa);
+  IHTMLElement* body=nullptr;
+  doc->get_body(&body);
+  bool hasContent=false;
+  if(body){
+    BSTR inner=nullptr;
+    if(SUCCEEDED(body->get_innerHTML(&inner))&&inner){
+      if(SysStringLen(inner)>40) hasContent=true;
+      SysFreeString(inner);
+    }
+    body->Release();
+  }
+  doc->Release();
+  if(hasContent){
     g_adLoaded=true;
     KillTimer(parent,2);
     InvalidateRect(g_hAdHost,nullptr,TRUE);
+  } else if(g_adTries==25){
+    g_adInjected=false;
+    LoadAdHtml();
   }
-  doc->Release();
 }
 
 static void ShutdownAd(){
