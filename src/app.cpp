@@ -27,6 +27,7 @@
 #include <cstring>
 #include <cwchar>
 #include <cctype>
+#include <cwctype>
 #include <cmath>
 #include <stdexcept>
 #pragma comment(lib,"user32.lib")
@@ -74,12 +75,42 @@ static std::wstring PlainNum(double v){
   if(s.empty()||s==L"-") s=L"0"; return s;
 }
 static bool ParseMoney(const std::wstring& in,double& out){
-  std::wstring c; for(wchar_t ch:in){ if(ch==L','||ch==L' '||ch==L'\t'||ch==L'$'||ch==0x20B9) continue; c+=ch; }
-  if(c.empty()) return false;
-  wchar_t* e=nullptr; double d=wcstod(c.c_str(),&e);
-  if(e==c.c_str()||*e!=0||!std::isfinite(d)) return false;
-  out=d; return true;
+  // Ignores words/symbols and extracts the amount: "refund 200" -> 200,
+  // "rs. 1,500.50" -> 1500.50, "200/-" -> 200, "refund -200" -> -200.
+  // If several numbers appear, the largest magnitude is used.
+  auto dig=[](wchar_t c){ return c>=L'0'&&c<=L'9'; };
+  bool found=false; double best=0;
+  size_t i=0,n=in.size();
+  while(i<n){
+    size_t j=i; bool neg=false;
+    if(in[j]==L'-'||in[j]==L'+'){
+      size_t k=j+1;
+      if(k<n&&(dig(in[k])||(in[k]==L'.'&&k+1<n&&dig(in[k+1])&&!iswalpha(in[k-1])))){
+        neg=(in[j]==L'-'); j=k;
+      } else { i++; continue; }
+    }
+    bool dotStart=(in[j]==L'.'&&j+1<n&&dig(in[j+1])&&(j==0||!iswalpha(in[j-1])));
+    if(j>=n||(!dig(in[j])&&!dotStart)){ i++; continue; }
+    double ip=0; bool any=false;
+    while(j<n&&dig(in[j])){ ip=ip*10+(in[j]-L'0'); any=true; j++; }
+    while(j+1<n&&in[j]==L','&&dig(in[j+1])){
+      j++;
+      while(j<n&&dig(in[j])){ ip=ip*10+(in[j]-L'0'); any=true; j++; }
+    }
+    double v=ip;
+    if(j+1<n&&in[j]==L'.'&&dig(in[j+1])){
+      j++; double sc=0.1;
+      while(j<n&&dig(in[j])){ v+=(in[j]-L'0')*sc; sc*=0.1; any=true; j++; }
+    } else if(j<n&&in[j]==L'.'&&any){ j++; }
+    if(!any){ i++; continue; }
+    if(neg) v=-v;
+    if(std::isfinite(v)&&(!found||fabs(v)>fabs(best))){ best=v; found=true; }
+    i=(j>i)?j:i+1;
+  }
+  if(found){ out=best; return true; }
+  return false;
 }
+
 static std::wstring TodayStr(){
   SYSTEMTIME st; GetLocalTime(&st); wchar_t b[16];
   swprintf(b,16,L"%02d/%02d/%04d",st.wDay,st.wMonth,st.wYear); return b;
@@ -1039,12 +1070,12 @@ static void EntrySave(EntryDlg* d,HWND hwnd){
   std::wstring date;
   if(!NormDate(Trim(GetText(d->hDate)),date)){ MessageBoxW(hwnd,L"Date must be dd/mm/yyyy (example: 04/12/2026).",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hDate); return; }
   double a=0,e=0,s=0,c=0;
-  if(!ParseMoney(Trim(GetText(d->hAmount)),a)){ MessageBoxW(hwnd,L"Please enter a valid Amount.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hAmount); return; }
+  if(!ParseMoney(Trim(GetText(d->hAmount)),a)){ MessageBoxW(hwnd,L"Please enter a valid Amount (words are OK, e.g. 'cash 500').",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hAmount); return; }
   std::wstring se=Trim(GetText(d->hExp)),sw=Trim(GetText(d->hSwipe)),sc=Trim(GetText(d->hCash));
-  if(!se.empty()&&!ParseMoney(se,e)){ MessageBoxW(hwnd,L"Expense is not a valid number.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hExp); return; }
-  if(!sw.empty()&&!ParseMoney(sw,s)){ MessageBoxW(hwnd,L"Swipe / QR is not a valid number.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hSwipe); return; }
+  if(!se.empty()&&!ParseMoney(se,e)){ MessageBoxW(hwnd,L"Expense needs a number. Words are ignored, e.g. 'refund 200'.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hExp); return; }
+  if(!sw.empty()&&!ParseMoney(sw,s)){ MessageBoxW(hwnd,L"Swipe / QR needs a number. Words are ignored, e.g. 'qr 1500'.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hSwipe); return; }
   if(sc.empty()) c=a-e-s;
-  else if(!ParseMoney(sc,c)){ MessageBoxW(hwnd,L"Cash Paid is not a valid number.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hCash); return; }
+  else if(!ParseMoney(sc,c)){ MessageBoxW(hwnd,L"Cash Paid needs a number. Words are ignored, e.g. 'cash 1670'.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hCash); return; }
   d->out->date=date; d->out->name=name; d->out->amount=a; d->out->exp=e; d->out->swipe=s; d->out->cash=c;
   d->ok=true; d->done=true;
 }
@@ -1073,7 +1104,7 @@ static LRESULT CALLBACK EntryProc(HWND h,UINT m,WPARAM w,LPARAM l){
       d->hExp=edits[3]; d->hSwipe=edits[4]; d->hCash=edits[5];
       SetWindowTextW(d->hDate,d->defDate.c_str());
       SetWindowTextW(d->hExp,L"0"); SetWindowTextW(d->hSwipe,L"0"); SetWindowTextW(d->hCash,L"0");
-      d->hHint=CreateWindowExW(0,L"STATIC",L"Auto: Amount - Expense - Swipe. You can edit it.",
+      d->hHint=CreateWindowExW(0,L"STATIC",L"Auto: Amount - Expense - Swipe. Words OK (refund 200).",
         WS_CHILD|WS_VISIBLE|SS_LEFT,S(20),S(434),W-S(40),S(16),h,(HMENU)40,g_hInst,nullptr);
       SendMessageW(d->hHint,WM_SETFONT,(WPARAM)g_fontSmall,TRUE);
       MakeBtn(h,L"SAVE ENTRY",1,C_GREEN);
