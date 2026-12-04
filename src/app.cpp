@@ -1355,6 +1355,9 @@ static LRESULT CALLBACK ListProc(HWND h,UINT m,WPARAM w,LPARAM l){
   return DefWindowProcW(h,m,w,l);
 }
 
+static void SafeInitAd(HWND h){ __try{ InitAd(h); } __except(EXCEPTION_EXECUTE_HANDLER){} }
+static void SafeShutdownAd(){ __try{ ShutdownAd(); } __except(EXCEPTION_EXECUTE_HANDLER){} }
+
 // ------------------------------ main layout --------------------------------
 static void Layout(HWND hwnd){
   if(!g_hList) return;
@@ -1840,7 +1843,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
         0,0,10,10,h,(HMENU)200,g_hInst,nullptr);
       RefreshList(h); Layout(h);
       SetTimer(h,1,15000,nullptr);
-      InitAd(h); Layout(h);
+      SafeInitAd(h); Layout(h);
       return 0;
     }
     case WM_SIZE: Layout(h); return 0;
@@ -1990,14 +1993,62 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
       DestroyWindow(h); return 0;
     }
     case WM_DESTROY:
-      KillTimer(h,1); KillTimer(h,2); ShutdownAd(); g_hMain=nullptr; PostQuitMessage(0); return 0;
+      KillTimer(h,1); KillTimer(h,2); SafeShutdownAd(); g_hMain=nullptr; PostQuitMessage(0); return 0;
   }
   return DefWindowProcW(h,m,w,l);
 }
 
+
+// ------------------------------ built-in self test --------------------------
+static int SelfTest(){
+  int fails=0;
+  auto ck=[&](bool c,const char* m){ if(!c){ fails++; OutputDebugStringA(m); } };
+  double v=0;
+  ck(ParseMoney(L"refund 200",v)&&v==200.0,"money:words");
+  ck(ParseMoney(L"1,500.50",v)&&fabs(v-1500.50)<1e-9,"money:commas");
+  ck(ParseMoney(L"rs.250",v)&&v==250.0,"money:abbrev");
+  ck(ParseMoney(L"200/-",v)&&v==200.0,"money:slash");
+  ck(ParseMoney(L"refund -200",v)&&v==-200.0,"money:negative");
+  ck(!ParseMoney(L"refund",v),"money:nodigits");
+  std::wstring d;
+  ck(NormDate(L"4/12/2026",d)&&d==L"04/12/2026","date:normalize");
+  ck(!NormDate(L"99/99/2026",d),"date:invalid");
+  ck(DateKey(L"04/12/2026")==20261204,"date:key");
+  ck(FmtMoney(313748.0)==L"313,748","format:thousands");
+  ck(FmtMoney(-1670.0)==L"-1,670","format:negative");
+  std::vector<std::pair<std::string,std::string>> parts;
+  parts.push_back(std::make_pair(std::string("a.txt"),std::string("hello")));
+  try{
+    auto buf=BuildZip(parts);
+    auto back=ReadZip(buf);
+    ck(back.count("a.txt")&&std::string(back["a.txt"].begin(),back["a.txt"].end())=="hello","zip:roundtrip");
+  }catch(...){ ck(false,"zip:exception"); }
+  wchar_t tp[MAX_PATH]; GetTempPathW(MAX_PATH,tp);
+  std::wstring savedPath=g_filePath;
+  auto savedEntries=g_entries;
+  g_filePath=std::wstring(tp)+L"dce_selftest.xlsx";
+  g_entries.clear();
+  Entry e{}; e.session=L"04/12/2026"; e.date=L"04/12/2026"; e.name=L"TEST NAME";
+  e.amount=13868; e.exp=0; e.swipe=12198; e.cash=1670;
+  g_entries.push_back(e);
+  ck(SaveXlsx(),"xlsx:save");
+  g_entries.clear();
+  try{ LoadXlsx(); }catch(...){ ck(false,"xlsx:load"); }
+  ck(g_entries.size()==1,"xlsx:count");
+  if(g_entries.size()==1){
+    ck(g_entries[0].name==L"TEST NAME","xlsx:name");
+    ck(g_entries[0].amount==13868.0&&g_entries[0].cash==1670.0,"xlsx:values");
+    ck(g_entries[0].session==L"04/12/2026","xlsx:session");
+  }
+  DeleteFileW(g_filePath.c_str());
+  g_filePath=savedPath; g_entries=savedEntries;
+  return fails?1:0;
+}
+
 // ------------------------------ entry point --------------------------------
-int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR,int nShow){
+int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR cmd,int nShow){
   g_hInst=hInst;
+  if(cmd&&wcsstr(cmd,L"/selftest")) return SelfTest();
   HANDLE mtx=CreateMutexW(nullptr,TRUE,L"Local\\DailyCashEntrySingleInstance");
   if(mtx&&GetLastError()==ERROR_ALREADY_EXISTS){
     HWND prev=FindWindowW(L"DCEMainWnd",nullptr);
