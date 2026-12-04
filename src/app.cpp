@@ -896,6 +896,15 @@ struct AdEvents : IDispatch {
 };
 
 
+static void StartIE(HWND parent);
+static HMODULE g_wv2Loader=nullptr;
+static ICoreWebView2Controller* g_wv2Controller=nullptr;
+static ICoreWebView2* g_wv2=nullptr;
+typedef HRESULT (STDAPICALLTYPE *PFN_GetVer)(PCWSTR,PWSTR*);
+typedef HRESULT (STDAPICALLTYPE *PFN_CreateEnv)(PCWSTR,PCWSTR,ICoreWebView2EnvironmentOptions*,
+  ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
+static PFN_CreateEnv g_pCreateEnv=nullptr;
+
 // -------------------- embedded loopback ad server (in-app) ------------------
 static HANDLE g_srvThread=nullptr;
 static SOCKET g_srvSock=INVALID_SOCKET;
@@ -1009,14 +1018,7 @@ static bool LoadAdHtml(){
   return ok;
 }
 
-static void StartIE(HWND parent);
-static HMODULE g_wv2Loader=nullptr;
-static ICoreWebView2Controller* g_wv2Controller=nullptr;
-static ICoreWebView2* g_wv2=nullptr;
-typedef HRESULT (STDAPICALLTYPE *PFN_GetVer)(PCWSTR,PWSTR*);
-typedef HRESULT (STDAPICALLTYPE *PFN_CreateEnv)(PCWSTR,PCWSTR,ICoreWebView2EnvironmentOptions*,
-  ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
-static PFN_CreateEnv g_pCreateEnv=nullptr;
+
 
 static bool TryInitWebView2(HWND host){
   wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr,exe,MAX_PATH);
