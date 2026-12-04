@@ -12,6 +12,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Fetch WebView2 SDK (modern ad engine, IE fallback kept)
+        shell: pwsh
+        run: |
+          $v="1.0.2903.40"
+          Invoke-WebRequest "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$v" -OutFile wv2.zip
+          Expand-Archive wv2.zip -DestinationPath packages\webview2 -Force
+          New-Item -ItemType Directory -Force build | Out-Null
+          Copy-Item packages\webview2\build\native\win-x86\WebView2Loader.dll build\WebView2Loader.dll -Force
+
       - name: Compile universal 32-bit app (MSVC, static CRT, Win7+)
         shell: cmd
         run: |
@@ -22,7 +31,7 @@ jobs:
           mkdir build 2>nul
           rc /nologo /I . /fo build\app.res src\app.rc
           if errorlevel 1 exit /b 1
-          cl /nologo /std:c++17 /O2 /MT /EHsc /arch:IA32 /W3 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /D_CRT_SECURE_NO_WARNINGS /Fobuild\ src\app.cpp build\app.res /Febuild\DailyCashEntry.exe /link /SUBSYSTEM:WINDOWS,6.00 /LARGEADDRESSAWARE /ENTRY:wWinMainCRTStartup
+          cl /nologo /std:c++17 /O2 /MT /EHsc /arch:IA32 /W3 /I packages\webview2\build\native\include /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /D_CRT_SECURE_NO_WARNINGS /Fobuild\ src\app.cpp build\app.res /Febuild\DailyCashEntry.exe /link /SUBSYSTEM:WINDOWS,6.00 /LARGEADDRESSAWARE /ENTRY:wWinMainCRTStartup
           if errorlevel 1 exit /b 1
 
       - name: Build installer (NSIS)
@@ -44,6 +53,7 @@ jobs:
           New-Item -ItemType Directory -Force dist, dist\Portable | Out-Null
           Copy-Item DailyCashEntry-Setup.exe dist\
           Copy-Item build\DailyCashEntry.exe dist\Portable\
+          Copy-Item build\WebView2Loader.dll dist\Portable\
           @"
           DAILY CASH ENTRY - PORTABLE
           ===========================

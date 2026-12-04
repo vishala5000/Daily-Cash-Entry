@@ -17,6 +17,8 @@
 #include <exdispid.h>
 #include <mshtml.h>
 #include <urlmon.h>
+#include <WebView2.h>
+#include <wrl.h>
 #include <winspool.h>
 #include <string>
 #include <vector>
@@ -519,7 +521,7 @@ static void LoadXlsx(){
     if(_stricmp(B.c_str(),"TOTAL")==0) continue;
     if(Trim(A2W(B)).empty()) continue;
     Entry e{};
-    e.name=Trim(A2W(B));
+    e.name=Trim(A2W(B)); if(!e.name.empty()) CharUpperW(&e.name[0]);
     e.date=IsNumStr(A)?SerialToDate(atof(A.c_str())):A2W(A);
     e.session=IsNumStr(G)?SerialToDate(atof(G.c_str())):A2W(G);
     if(e.date.empty()) e.date=e.session;
@@ -894,6 +896,7 @@ static LRESULT CALLBACK AdHostProc(HWND h,UINT m,WPARAM w,LPARAM l){
   switch(m){
     case WM_SIZE:
       if(g_pInPlace){ RECT rc; GetClientRect(h,&rc); g_pInPlace->SetObjectRects(&rc,&rc); }
+      if(g_wv2Controller){ RECT rc; GetClientRect(h,&rc); g_wv2Controller->put_Bounds(rc); }
       return 0;
     case WM_ERASEBKGND:{
       HDC dc=(HDC)w; RECT rc; GetClientRect(h,&rc);
@@ -933,13 +936,78 @@ static bool LoadAdHtml(){
   return ok;
 }
 
-static void InitAd(HWND parent){
-  WNDCLASSW wc{}; wc.lpfnWndProc=AdHostProc; wc.hInstance=g_hInst;
-  wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.lpszClassName=L"DCEAdHost";
-  RegisterClassW(&wc);
-  g_hAdHost=CreateWindowExW(0,L"DCEAdHost",L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN,
-    0,0,AD_W,AD_H,parent,(HMENU)(INT_PTR)300,g_hInst,nullptr);
-  if(!g_hAdHost) return;
+static void StartIE(HWND parent);
+static HMODULE g_wv2Loader=nullptr;
+static ICoreWebView2Controller* g_wv2Controller=nullptr;
+static ICoreWebView2* g_wv2=nullptr;
+typedef HRESULT (STDAPICALLTYPE *PFN_GetVer)(PCWSTR,PWSTR*);
+typedef HRESULT (STDAPICALLTYPE *PFN_CreateEnv)(PCWSTR,PCWSTR,ICoreWebView2EnvironmentOptions*,
+  ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
+static PFN_CreateEnv g_pCreateEnv=nullptr;
+
+static bool TryInitWebView2(HWND host){
+  wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr,exe,MAX_PATH);
+  std::wstring dir=exe; dir.resize(dir.find_last_of(L'\\'));
+  g_wv2Loader=LoadLibraryW((dir+L"\\WebView2Loader.dll").c_str());
+  if(!g_wv2Loader) return false;
+  auto getVer=(PFN_GetVer)GetProcAddress(g_wv2Loader,"GetAvailableCoreWebView2BrowserVersionString");
+  g_pCreateEnv=(PFN_CreateEnv)GetProcAddress(g_wv2Loader,"CreateCoreWebView2EnvironmentWithOptions");
+  if(!getVer||!g_pCreateEnv){ FreeLibrary(g_wv2Loader); g_wv2Loader=nullptr; return false; }
+  PWSTR ver=nullptr;
+  if(FAILED(getVer(nullptr,&ver))||!ver){ FreeLibrary(g_wv2Loader); g_wv2Loader=nullptr; return false; }
+  CoTaskMemFree(ver);
+  wchar_t lad[MAX_PATH]; std::wstring ud;
+  if(SUCCEEDED(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,0,lad))){
+    std::wstring base=std::wstring(lad)+L"\\DailyCashEntry";
+    CreateDirectoryW(base.c_str(),nullptr);
+    ud=base+L"\\WebView2";
+    CreateDirectoryW(ud.c_str(),nullptr);
+  }
+  using Microsoft::WRL::Callback;
+  auto envCb=Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+    [host](HRESULT result,ICoreWebView2Environment* env)->HRESULT{
+      if(FAILED(result)||!env){ StartIE(GetParent(host)); return S_OK; }
+      auto ctrlCb=Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+        [host](HRESULT r2,ICoreWebView2Controller* ctrl)->HRESULT{
+          if(FAILED(r2)||!ctrl){ StartIE(GetParent(host)); return S_OK; }
+          g_wv2Controller=ctrl; ctrl->AddRef();
+          ctrl->get_CoreWebView2(&g_wv2);
+          RECT rc; GetClientRect(host,&rc); ctrl->put_Bounds(rc);
+          ICoreWebView2Settings* st=nullptr;
+          if(SUCCEEDED(g_wv2->get_Settings(&st))&&st){
+            st->put_IsScriptEnabled(TRUE);
+            st->put_AreDefaultScriptDialogsEnabled(FALSE);
+            st->put_IsStatusBarEnabled(FALSE);
+            st->put_AreDevToolsEnabled(FALSE);
+            st->put_AreDefaultContextMenusEnabled(FALSE);
+            st->put_IsZoomControlEnabled(FALSE);
+            st->put_AreHostObjectsAllowed(FALSE);
+            st->put_IsWebMessageEnabled(FALSE);
+            st->Release();
+          }
+          EventRegistrationToken tok;
+          g_wv2->add_NewWindowRequested(
+            Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+              [](ICoreWebView2*,ICoreWebView2NewWindowRequestedEventArgs* args)->HRESULT{
+                args->put_Handled(TRUE);
+                PWSTR uri=nullptr; args->get_Uri(&uri);
+                if(uri){ ShellExecuteW(nullptr,L"open",uri,nullptr,nullptr,SW_SHOWNORMAL); CoTaskMemFree(uri); }
+                return S_OK;
+              }).Get(),&tok);
+          g_wv2->NavigateToString(AD_HTML);
+          g_adLoaded=true;
+          InvalidateRect(host,nullptr,TRUE);
+          return S_OK;
+        }).Get();
+      env->CreateCoreWebView2Controller(host,ctrlCb);
+      return S_OK;
+    }).Get();
+  HRESULT hr=g_pCreateEnv(nullptr,ud.empty()?nullptr:ud.c_str(),nullptr,envCb);
+  if(FAILED(hr)){ FreeLibrary(g_wv2Loader); g_wv2Loader=nullptr; return false; }
+  return true;
+}
+
+static void StartIE(HWND parent){
   if(FAILED(CoCreateInstance(CLSID_WebBrowser,nullptr,CLSCTX_INPROC_SERVER,
       IID_IOleObject,(void**)&g_pOle))||!g_pOle) return;
   AdSite* site=new AdSite(g_hAdHost);
@@ -966,8 +1034,18 @@ static void InitAd(HWND parent){
     u.vt=VT_BSTR; u.bstrVal=SysAllocString(L"about:blank");
     g_pBrowser->Navigate2(&u,&f,&t,&tn,&pn);
     SysFreeString(u.bstrVal);
-    SetTimer(parent,2,400,nullptr);
+    SetTimer(parent,2,600,nullptr);
   }
+}
+
+static void InitAd(HWND parent){
+  WNDCLASSW wc{}; wc.lpfnWndProc=AdHostProc; wc.hInstance=g_hInst;
+  wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.lpszClassName=L"DCEAdHost";
+  RegisterClassW(&wc);
+  g_hAdHost=CreateWindowExW(0,L"DCEAdHost",L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN,
+    0,0,AD_W,AD_H,parent,(HMENU)(INT_PTR)300,g_hInst,nullptr);
+  if(!g_hAdHost) return;
+  if(!TryInitWebView2(g_hAdHost)) StartIE(parent);
 }
 
 static void AdTick(HWND parent){
@@ -1006,6 +1084,9 @@ static void AdTick(HWND parent){
 }
 
 static void ShutdownAd(){
+  if(g_wv2){ g_wv2->Release(); g_wv2=nullptr; }
+  if(g_wv2Controller){ g_wv2Controller->Close(); g_wv2Controller->Release(); g_wv2Controller=nullptr; }
+  if(g_wv2Loader){ FreeLibrary(g_wv2Loader); g_wv2Loader=nullptr; }
   if(g_pCP&&g_adCookie){ g_pCP->Unadvise(g_adCookie); g_adCookie=0; }
   if(g_pCP){ g_pCP->Release(); g_pCP=nullptr; }
   if(g_pBrowser){ g_pBrowser->Release(); g_pBrowser=nullptr; }
@@ -1222,6 +1303,7 @@ static void Layout(HWND hwnd){
   int adX=(W-AD_W)/2; if(adX<S(16)) adX=S(16);
   g_adRect={adX,adY,adX+AD_W,adY+AD_H};
   if(g_hAdHost) MoveWindow(g_hAdHost,adX,adY,AD_W,AD_H,TRUE);
+  if(g_wv2Controller){ RECT rc; GetClientRect(g_hAdHost,&rc); g_wv2Controller->put_Bounds(rc); }
   int lw=W-S(32),lh=(adY-S(22))-g_listTop;
   MoveWindow(g_hList,S(16),g_listTop,lw,lh>0?lh:0,TRUE);
   const int pct[6]={14,26,15,12,15,18};
@@ -1283,6 +1365,7 @@ static void EntrySave(EntryDlg* d,HWND hwnd){
   if(!sw.empty()&&!ParseMoney(sw,s)){ MessageBoxW(hwnd,L"Swipe / QR needs a number. Words are ignored, e.g. 'qr 1500'.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hSwipe); return; }
   if(sc.empty()) c=a-e-s;
   else if(!ParseMoney(sc,c)){ MessageBoxW(hwnd,L"Cash Paid needs a number. Words are ignored, e.g. 'cash 1670'.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hCash); return; }
+  if(!name.empty()) CharUpperW(&name[0]);
   d->out->date=date; d->out->name=name; d->out->amount=a; d->out->exp=e; d->out->swipe=s; d->out->cash=c;
   d->ok=true; d->done=true;
 }
@@ -1572,7 +1655,7 @@ static void PrintCurrent(HWND hwnd){
       drawHeader();
     };
     auto drawRow=[&](const std::wstring cols[6],bool total,int alt,bool negCash){
-      SelectObject(dc,total?pfb:pf);
+      SelectObject(dc,pfb);
       RECT mr{0,0,cw[1]-2*pad,0};
       DrawTextW(dc,cols[1].c_str(),-1,&mr,DT_CALCRECT|DT_WORDBREAK|DT_EDITCONTROL|DT_NOPREFIX);
       int rh=std::max(rowH,(int)mr.bottom+2*(int)(4*scale));
