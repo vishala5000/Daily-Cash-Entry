@@ -8,6 +8,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winhttp.h>
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
@@ -48,6 +49,7 @@
 #pragma comment(lib,"advapi32.lib")
 #pragma comment(lib,"urlmon.lib")
 #pragma comment(lib,"ws2_32.lib")
+#pragma comment(lib,"winhttp.lib")
 
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
 
@@ -900,6 +902,8 @@ static void StartIE(HWND parent);
 static HMODULE g_wv2Loader=nullptr;
 static ICoreWebView2Controller* g_wv2Controller=nullptr;
 static ICoreWebView2* g_wv2=nullptr;
+static bool g_wv2Runtime=false;
+static bool g_wv2Active=false;
 typedef HRESULT (STDAPICALLTYPE *PFN_GetVer)(PCWSTR,PWSTR*);
 typedef HRESULT (STDAPICALLTYPE *PFN_CreateEnv)(PCWSTR,PCWSTR,ICoreWebView2EnvironmentOptions*,
   ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler*);
@@ -986,7 +990,13 @@ static LRESULT CALLBACK AdHostProc(HWND h,UINT m,WPARAM w,LPARAM l){
       if(!g_adLoaded){
         SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(148,163,184));
         HGDIOBJ of=SelectObject(dc,g_fontSmall);
-        DrawTextW(dc,(g_srvRun?L"Loading advertisement...":L"Advertisement server unavailable"),-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        wchar_t am[160];
+        if(!g_srvRun) swprintf(am,160,L"Advertisement server unavailable");
+        else if(g_wv2Active) swprintf(am,160,L"WebView2  port %u  (F9 = diagnose)",(unsigned)g_srvPort);
+        else if(g_wv2Runtime) swprintf(am,160,L"WebView2 starting  port %u  (F9 = diagnose)",(unsigned)g_srvPort);
+        else if(g_pBrowser) swprintf(am,160,L"Internet Explorer  port %u  (F9 = diagnose)",(unsigned)g_srvPort);
+        else swprintf(am,160,L"Starting ad server  port %u  (F9 = diagnose)",(unsigned)g_srvPort);
+        DrawTextW(dc,am,-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         SelectObject(dc,of);
       }
       return 1;
@@ -1031,6 +1041,7 @@ static bool TryInitWebView2(HWND host){
   PWSTR ver=nullptr;
   if(FAILED(getVer(nullptr,&ver))||!ver){ FreeLibrary(g_wv2Loader); g_wv2Loader=nullptr; return false; }
   CoTaskMemFree(ver);
+  g_wv2Runtime=true;
   wchar_t lad[MAX_PATH]; std::wstring ud;
   if(SUCCEEDED(SHGetFolderPathW(nullptr,CSIDL_LOCAL_APPDATA,nullptr,0,lad))){
     std::wstring base=std::wstring(lad)+L"\\DailyCashEntry";
@@ -1047,6 +1058,7 @@ static bool TryInitWebView2(HWND host){
           if(FAILED(r2)||!ctrl){ StartIE(GetParent(host)); return S_OK; }
           g_wv2Controller=ctrl; ctrl->AddRef();
           ctrl->get_CoreWebView2(&g_wv2);
+          g_wv2Active=true;
           RECT rc; GetClientRect(host,&rc); ctrl->put_Bounds(rc);
           ICoreWebView2Settings* st=nullptr;
           if(SUCCEEDED(g_wv2->get_Settings(&st))&&st){
@@ -1357,6 +1369,65 @@ static LRESULT CALLBACK ListProc(HWND h,UINT m,WPARAM w,LPARAM l){
 
 static void SafeInitAd(HWND h){ __try{ InitAd(h); } __except(EXCEPTION_EXECUTE_HANDLER){} }
 static void SafeShutdownAd(){ __try{ ShutdownAd(); } __except(EXCEPTION_EXECUTE_HANDLER){} }
+
+
+// ------------------------------ ad diagnostics ------------------------------
+static std::wstring ProbeAdNetwork(){
+  wchar_t b[256];
+  HINTERNET ses=WinHttpOpen(L"DCE/1.0",WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+    WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0);
+  if(!ses) return L"network probe: WinHttpOpen failed\n";
+  WinHttpSetTimeouts(ses,5000,5000,5000,8000);
+  HINTERNET con=WinHttpConnect(ses,L"bauval.org",443,0);
+  if(!con){ WinHttpCloseHandle(ses); return L"network probe: connect failed\n"; }
+  HINTERNET req=WinHttpOpenRequest(con,L"GET",L"/22/a1c60c0f0471597ad303149e139ba855",
+    nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT,WINHTTP_FLAG_SECURE);
+  if(!req){ WinHttpCloseHandle(con); WinHttpCloseHandle(ses); return L"network probe: request create failed\n"; }
+  if(!WinHttpSendRequest(req,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)){
+    swprintf(b,256,L"network probe: send failed err=%lu\n",GetLastError());
+    WinHttpCloseHandle(req); WinHttpCloseHandle(con); WinHttpCloseHandle(ses); return b;
+  }
+  if(!WinHttpReceiveResponse(req,nullptr)){
+    swprintf(b,256,L"network probe: receive failed err=%lu (12175 = TLS/cert problem)\n",GetLastError());
+    WinHttpCloseHandle(req); WinHttpCloseHandle(con); WinHttpCloseHandle(ses); return b;
+  }
+  DWORD status=0, sz=sizeof status;
+  WinHttpQueryHeaders(req,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_HEADER_NAME_BY_INDEX,&status,&sz,WINHTTP_NO_HEADER_INDEX);
+  DWORD total=0, avail=0; char buf[4096];
+  while(WinHttpQueryDataAvailable(req,&avail)&&avail>0){
+    DWORD chunk=(avail>sizeof(buf))?sizeof(buf):avail, rd=0;
+    if(!WinHttpReadData(req,buf,chunk,&rd)||rd==0) break;
+    total+=rd; if(total>200000) break;
+  }
+  swprintf(b,256,L"network probe: HTTPS status=%lu, ad-script bytes=%lu\n",status,total);
+  WinHttpCloseHandle(req); WinHttpCloseHandle(con); WinHttpCloseHandle(ses);
+  return b;
+}
+
+static std::wstring DiagnoseAds(){
+  std::wstring r=L"=== DAILY CASH ENTRY - AD DIAGNOSTICS ===\n\n";
+  wchar_t b[512];
+  if(g_srvThread&&g_srvRun){
+    swprintf(b,512,L"[OK] Embedded ad server running\n     Port : %u\n     URL  : %s\n",
+      (unsigned)g_srvPort,g_adUrl.c_str());
+  } else {
+    swprintf(b,512,L"[!!] Embedded ad server NOT running - ads disabled by design\n");
+  }
+  r+=b; r+=L"\n";
+  if(g_wv2Active)      r+=L"[OK] Engine: WebView2 (Chromium/Edge) - ACTIVE\n";
+  else if(g_wv2Runtime)r+=L"[..] Engine: WebView2 runtime found, controller not ready\n";
+  else if(g_pBrowser)  r+=L"[..] Engine: Internet Explorer (legacy fallback) - ACTIVE\n";
+  else                 r+=L"[--] Engine: none initialized\n";
+  r+=L"\n";
+  r+=ProbeAdNetwork();
+  r+=L"\n--- How to read this ---\n";
+  r+=L"status=200 + bytes>0, but slot blank  ->  the network returned NO AD (no-fill).\n";
+  r+=L"                                          That is a publisher/domain/account setting,\n";
+  r+=L"                                          not an app bug. Whitelist your domain in Adsterra.\n";
+  r+=L"send/receive failed or status=0       ->  no internet / firewall / TLS issue on this PC.\n";
+  return r;
+}
 
 // ------------------------------ main layout --------------------------------
 static void Layout(HWND hwnd){
@@ -1973,6 +2044,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
         case 104: PrintCurrent(h); return 0;
         case 105: DoDelete(h); return 0;
         case 106: DoExcel(h); return 0;
+        case 107: MessageBoxW(h,DiagnoseAds().c_str(),L"Ad Diagnostics",MB_ICONINFORMATION); return 0;
       }
       break;
     }
@@ -2117,9 +2189,9 @@ int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR cmd,int nShow){
   if(!g_hMain) return 1;
   ACCEL acc[]={
     {FCONTROL|FVIRTKEY,'N',101},{FCONTROL|FVIRTKEY,'P',104},
-    {FVIRTKEY,VK_DELETE,105},{FVIRTKEY,VK_F5,103}
+    {FVIRTKEY,VK_DELETE,105},{FVIRTKEY,VK_F5,103},{FVIRTKEY,VK_F9,107}
   };
-  g_hAccel=CreateAcceleratorTableW(acc,4);
+  g_hAccel=CreateAcceleratorTableW(acc,5);
   ShowWindow(g_hMain,nShow); UpdateWindow(g_hMain);
   MSG msg;
   while(GetMessageW(&msg,nullptr,0,0)>0){
