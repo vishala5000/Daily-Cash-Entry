@@ -630,7 +630,7 @@ static bool SaveXlsx(){
     "<cellXfs count=\"9\">"
     "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
     "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"
-    "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\"/>"
+    "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment wrapText=\"1\" vertical=\"top\"/></xf>"
     "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>"
     "<xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>"
     "<xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>"
@@ -980,6 +980,192 @@ static void ShutdownAd(){
   if(g_hAdHost){ DestroyWindow(g_hAdHost); g_hAdHost=nullptr; }
 }
 
+
+// --------------------- auto-wrapping multi-line list -----------------------
+struct DispRow{ std::wstring c[6]; bool total; };
+static std::vector<DispRow> g_disp;
+static std::vector<int> g_rowH;
+static int g_colW[6]={0,0,0,0,0,0};
+static int g_selRow=-1, g_scrollY=0;
+
+static void ListUpdateScroll(HWND h){
+  RECT cr; GetClientRect(h,&cr);
+  int page=cr.bottom-S(28); if(page<0) page=0;
+  int total=0; for(int hh:g_rowH) total+=hh;
+  int maxY=std::max(0,total-page);
+  if(g_scrollY>maxY) g_scrollY=maxY;
+  if(g_scrollY<0) g_scrollY=0;
+  SCROLLINFO si{sizeof(si),SIF_RANGE|SIF_PAGE|SIF_POS,0,total>0?total-1:0,(UINT)page,g_scrollY,0};
+  SetScrollInfo(h,SB_VERT,&si,TRUE);
+}
+static void ListScrollTo(HWND h,int y){
+  RECT cr; GetClientRect(h,&cr);
+  int page=cr.bottom-S(28); if(page<0) page=0;
+  int total=0; for(int hh:g_rowH) total+=hh;
+  int maxY=std::max(0,total-page);
+  g_scrollY=std::min(std::max(0,y),maxY);
+  ListUpdateScroll(h);
+  InvalidateRect(h,nullptr,FALSE);
+}
+static void ListRebuild(){
+  if(!g_hList) return;
+  g_rowH.assign(g_disp.size(),S(26));
+  HDC dc=GetDC(g_hList);
+  HGDIOBJ of=SelectObject(dc,g_font);
+  int pad=S(6), vp=S(4);
+  int nw=g_colW[1]-2*pad; if(nw<S(40)) nw=S(40);
+  for(size_t i=0;i<g_disp.size();i++){
+    RECT mr{0,0,nw,0};
+    DrawTextW(dc,g_disp[i].c[1].c_str(),-1,&mr,DT_CALCRECT|DT_WORDBREAK|DT_EDITCONTROL|DT_NOPREFIX);
+    int h=mr.bottom+2*vp;
+    if(h<S(26)) h=S(26);
+    g_rowH[i]=h;
+  }
+  SelectObject(dc,of); ReleaseDC(g_hList,dc);
+  ListUpdateScroll(g_hList);
+  InvalidateRect(g_hList,nullptr,FALSE);
+}
+static void ListEnsure(HWND h,int row){
+  if(row<0||row>=(int)g_rowH.size()) return;
+  int top=0; for(int i=0;i<row;i++) top+=g_rowH[i];
+  int bot=top+g_rowH[row];
+  RECT cr; GetClientRect(h,&cr);
+  int view=cr.bottom-S(28);
+  if(top<g_scrollY) g_scrollY=top;
+  else if(bot>g_scrollY+view) g_scrollY=bot-view;
+  ListUpdateScroll(h);
+  InvalidateRect(h,nullptr,FALSE);
+}
+static void ListSelect(int row){
+  if(row<0||row>=(int)g_disp.size()) return;
+  g_selRow=row;
+  if(g_hList) ListEnsure(g_hList,row);
+}
+static LRESULT CALLBACK ListProc(HWND h,UINT m,WPARAM w,LPARAM l){
+  const int hdrH=S(28);
+  switch(m){
+    case WM_SIZE: ListRebuild(); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_SETFOCUS: case WM_KILLFOCUS: InvalidateRect(h,nullptr,FALSE); return 0;
+    case WM_VSCROLL:{
+      RECT cr; GetClientRect(h,&cr);
+      int page=cr.bottom-hdrH, y=g_scrollY;
+      switch(LOWORD(w)){
+        case SB_LINEUP: y-=S(28); break;
+        case SB_LINEDOWN: y+=S(28); break;
+        case SB_PAGEUP: y-=page; break;
+        case SB_PAGEDOWN: y+=page; break;
+        case SB_TOP: y=0; break;
+        case SB_BOTTOM: y=1<<30; break;
+        case SB_THUMBTRACK: case SB_THUMBPOSITION:{
+          SCROLLINFO si{sizeof(si),SIF_TRACKPOS};
+          GetScrollInfo(h,SB_VERT,&si); y=si.nTrackPos; break;
+        }
+      }
+      ListScrollTo(h,y); return 0;
+    }
+    case WM_MOUSEWHEEL:{
+      int d=GET_WHEEL_DELTA_WPARAM(w);
+      ListScrollTo(h,g_scrollY-MulDiv(d,S(28)*3,120)); return 0;
+    }
+    case WM_LBUTTONDOWN:{
+      SetFocus(h);
+      int py=(int)(short)HIWORD(l);
+      if(py<hdrH) return 0;
+      int y=hdrH-g_scrollY;
+      for(size_t i=0;i<g_disp.size();i++){
+        if(py>=y&&py<y+g_rowH[i]){ g_selRow=(int)i; InvalidateRect(h,nullptr,FALSE); break; }
+        y+=g_rowH[i];
+      }
+      return 0;
+    }
+    case WM_KEYDOWN:{
+      int n=(int)g_disp.size(); if(!n) return 0;
+      int sel=g_selRow<0?0:g_selRow;
+      switch(w){
+        case VK_DOWN: sel=std::min(n-1,sel+1); break;
+        case VK_UP: sel=std::max(0,sel-1); break;
+        case VK_HOME: sel=0; break;
+        case VK_END: sel=n-1; break;
+        case VK_NEXT:{ RECT cr;GetClientRect(h,&cr); ListScrollTo(h,g_scrollY+cr.bottom-hdrH); return 0; }
+        case VK_PRIOR:{ RECT cr;GetClientRect(h,&cr); ListScrollTo(h,g_scrollY-(cr.bottom-hdrH)); return 0; }
+        default: return 0;
+      }
+      g_selRow=sel; ListEnsure(h,sel); return 0;
+    }
+    case WM_PAINT:{
+      PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps);
+      RECT cr; GetClientRect(h,&cr);
+      HDC mem=CreateCompatibleDC(dc);
+      HBITMAP bmp=CreateCompatibleBitmap(dc,cr.right,cr.bottom);
+      HGDIOBJ obm=SelectObject(mem,bmp);
+      HBRUSH bw=CreateSolidBrush(RGB(255,255,255)); FillRect(mem,&cr,bw); DeleteObject(bw);
+      HPEN pen=CreatePen(PS_SOLID,1,RGB(203,213,225));
+      HGDIOBJ open_=SelectObject(mem,pen);
+      HBRUSH brSel=CreateSolidBrush(C_INDIGO), brAlt=CreateSolidBrush(RGB(238,242,255)),
+             brW=CreateSolidBrush(RGB(255,255,255)), brTot=CreateSolidBrush(RGB(254,243,199)),
+             brHdr=CreateSolidBrush(RGB(49,46,129));
+      SetBkMode(mem,TRANSPARENT);
+      const wchar_t* hdr[6]={L"DATE",L"NAME",L"AMOUNT",L"EXP",L"SWIPE / QR",L"CASH PAID"};
+      int pad=S(6), vp=S(4);
+      HRGN clip=CreateRectRgn(0,hdrH,cr.right,cr.bottom);
+      SelectClipRgn(mem,clip);
+      int y=hdrH-g_scrollY;
+      for(size_t i=0;i<g_disp.size();i++){
+        int rh=g_rowH[i];
+        if(y+rh>hdrH&&y<cr.bottom){
+          bool total=g_disp[i].total, sel=((int)i==g_selRow);
+          HBRUSH fill=total?brTot:sel?brSel:((i%2)?brAlt:brW);
+          SelectObject(mem,fill);
+          SelectObject(mem,total?g_fontB:g_font);
+          int x=0;
+          for(int c=0;c<6;c++){
+            RECT rc{x,y,x+g_colW[c],y+rh};
+            Rectangle(mem,rc.left,rc.top,rc.right+1,rc.bottom+1);
+            COLORREF tc=total?RGB(146,64,14):sel?RGB(255,255,255):(c==0?RGB(71,85,105):RGB(15,23,42));
+            SetTextColor(mem,tc);
+            RECT tr=rc;
+            if(c==1){
+              tr.left+=pad; tr.right-=pad; tr.top+=vp; tr.bottom-=vp;
+              DrawTextW(mem,g_disp[i].c[1].c_str(),-1,&tr,DT_LEFT|DT_TOP|DT_WORDBREAK|DT_EDITCONTROL|DT_NOPREFIX);
+            } else {
+              UINT fmt=DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX;
+              if(c==0) fmt|=DT_CENTER;
+              else{ fmt|=DT_RIGHT; tr.right-=pad; }
+              DrawTextW(mem,g_disp[i].c[c].c_str(),-1,&tr,fmt);
+            }
+            x+=g_colW[c];
+          }
+        }
+        y+=rh; if(y>=cr.bottom) break;
+      }
+      SelectClipRgn(mem,nullptr); DeleteObject(clip);
+      if(g_disp.empty()){
+        SelectObject(mem,g_font); SetTextColor(mem,RGB(148,163,184));
+        RECT er{0,hdrH,cr.right,cr.bottom};
+        DrawTextW(mem,L"No entries yet - click + ADD OPERATOR",-1,&er,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+      }
+      SelectObject(mem,brHdr); SelectObject(mem,g_fontB);
+      SetTextColor(mem,RGB(255,255,255));
+      int x=0;
+      for(int c=0;c<6;c++){
+        RECT rc{x,0,x+g_colW[c],hdrH};
+        Rectangle(mem,rc.left,rc.top,rc.right+1,rc.bottom+1);
+        DrawTextW(mem,hdr[c],-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+        x+=g_colW[c];
+      }
+      BitBlt(dc,0,0,cr.right,cr.bottom,mem,0,0,SRCCOPY);
+      SelectObject(mem,open_);
+      SelectObject(mem,GetStockObject(NULL_BRUSH));
+      DeleteObject(pen); DeleteObject(brSel); DeleteObject(brAlt); DeleteObject(brW);
+      DeleteObject(brTot); DeleteObject(brHdr);
+      SelectObject(mem,obm); DeleteObject(bmp); DeleteDC(mem);
+      EndPaint(h,&ps); return 0;
+    }
+  }
+  return DefWindowProcW(h,m,w,l);
+}
+
 // ------------------------------ main layout --------------------------------
 static void Layout(HWND hwnd){
   if(!g_hList) return;
@@ -1005,49 +1191,36 @@ static void Layout(HWND hwnd){
   int lw=W-S(32),lh=(adY-S(22))-g_listTop;
   MoveWindow(g_hList,S(16),g_listTop,lw,lh>0?lh:0,TRUE);
   const int pct[6]={14,26,15,12,15,18};
-  for(int i=0;i<6;i++) ListView_SetColumnWidth(g_hList,i,MulDiv(lw,pct[i],100));
+  for(int i=0;i<6;i++) g_colW[i]=MulDiv(lw,pct[i],100);
+  ListRebuild();
   InvalidateRect(hwnd,nullptr,FALSE);
 }
 static void RefreshList(HWND hwnd){
   auto rows=CurrentRows(); Totals t=CalcTotals(rows);
-  ListView_DeleteAllItems(g_hList);
-  g_rowMap.clear();
-  int r=0;
+  g_disp.clear(); g_rowMap.clear();
   for(int idx:rows){
-    auto& e=g_entries[idx];
-    LVITEMW it{}; it.mask=LVIF_TEXT; it.iItem=r; it.pszText=(LPWSTR)e.date.c_str();
-    ListView_InsertItem(g_hList,&it);
-    ListView_SetItemText(g_hList,r,1,(LPWSTR)e.name.c_str());
-    std::wstring a=FmtMoney(e.amount),ex=FmtMoney(e.exp),sw=FmtMoney(e.swipe),ca=FmtMoney(e.cash);
-    ListView_SetItemText(g_hList,r,2,(LPWSTR)a.c_str());
-    ListView_SetItemText(g_hList,r,3,(LPWSTR)ex.c_str());
-    ListView_SetItemText(g_hList,r,4,(LPWSTR)sw.c_str());
-    ListView_SetItemText(g_hList,r,5,(LPWSTR)ca.c_str());
-    g_rowMap.push_back(idx); r++;
+    auto& e=g_entries[idx]; DispRow r{};
+    r.c[0]=e.date; r.c[1]=e.name;
+    r.c[2]=FmtMoney(e.amount); r.c[3]=FmtMoney(e.exp);
+    r.c[4]=FmtMoney(e.swipe); r.c[5]=FmtMoney(e.cash);
+    r.total=false; g_disp.push_back(r); g_rowMap.push_back(idx);
   }
   if(!rows.empty()){
-    LVITEMW it{}; it.mask=LVIF_TEXT; it.iItem=r; it.pszText=(LPWSTR)L"";
-    ListView_InsertItem(g_hList,&it);
-    ListView_SetItemText(g_hList,r,1,(LPWSTR)L"TOTAL");
-    std::wstring a=FmtMoney(t.a),ex=FmtMoney(t.e),sw=FmtMoney(t.s),ca=FmtMoney(t.c);
-    ListView_SetItemText(g_hList,r,2,(LPWSTR)a.c_str());
-    ListView_SetItemText(g_hList,r,3,(LPWSTR)ex.c_str());
-    ListView_SetItemText(g_hList,r,4,(LPWSTR)sw.c_str());
-    ListView_SetItemText(g_hList,r,5,(LPWSTR)ca.c_str());
-    g_rowMap.push_back(-1);
+    DispRow r{}; r.c[1]=L"TOTAL";
+    r.c[2]=FmtMoney(t.a); r.c[3]=FmtMoney(t.e); r.c[4]=FmtMoney(t.s); r.c[5]=FmtMoney(t.c);
+    r.total=true; g_disp.push_back(r); g_rowMap.push_back(-1);
   }
+  if(g_selRow>=(int)g_disp.size()) g_selRow=(int)g_disp.size()-1;
   bool has=false;
   if(!g_viewAll) for(auto& e:g_entries) if(e.session==g_view){ has=true; break; }
   g_moreVisible=has;
   ShowWindow(g_btn[BTN_MORE],has?SW_SHOW:SW_HIDE);
   Layout(hwnd);
+  ListRebuild();
 }
 static void SelectEntryRow(int entryIdx){
   for(size_t i=0;i<g_rowMap.size();i++)
-    if(g_rowMap[i]==entryIdx){
-      ListView_SetItemState(g_hList,(int)i,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
-      ListView_EnsureVisible(g_hList,(int)i,FALSE); break;
-    }
+    if(g_rowMap[i]==entryIdx){ ListSelect((int)i); break; }
 }
 
 // ------------------------------ entry dialog -------------------------------
@@ -1365,25 +1538,32 @@ static void PrintCurrent(HWND hwnd){
       drawHeader();
     };
     auto drawRow=[&](const std::wstring cols[6],bool total,int alt,bool negCash){
-      if(y+rowH>py-(int)(30*scale)){ newPage(false); }
+      SelectObject(dc,total?pfb:pf);
+      RECT mr{0,0,cw[1]-2*pad,0};
+      DrawTextW(dc,cols[1].c_str(),-1,&mr,DT_CALCRECT|DT_WORDBREAK|DT_EDITCONTROL|DT_NOPREFIX);
+      int rh=std::max(rowH,(int)mr.bottom+2*(int)(4*scale));
+      if(y+rh>py-(int)(30*scale)){ newPage(false); }
       int x=x0;
       SelectObject(dc,total?brTot:(alt?brAlt:brW));
-      SelectObject(dc,total?pfb:pf);
       for(int i=0;i<6;i++){
-        RECT r{x,y,x+cw[i],y+rowH};
+        RECT r{x,y,x+cw[i],y+rh};
         Rectangle(dc,r.left,r.top,r.right+1,r.bottom+1);
         COLORREF tc=total?RGB(146,64,14):(i==0?RGB(71,85,105):RGB(15,23,42));
         if(i==5&&negCash&&!total) tc=RGB(220,38,38);
         SetTextColor(dc,tc);
         RECT tr=r;
-        UINT fmt=DT_VCENTER|DT_SINGLELINE;
-        if(i==0) fmt|=DT_CENTER;
-        else if(i==1){ fmt|=DT_LEFT; tr.left+=pad; }
-        else{ fmt|=DT_RIGHT; tr.right-=pad; }
-        DrawTextW(dc,cols[i].c_str(),-1,&tr,fmt);
+        if(i==1){
+          tr.left+=pad; tr.right-=pad; tr.top+=(int)(4*scale); tr.bottom-=(int)(4*scale);
+          DrawTextW(dc,cols[i].c_str(),-1,&tr,DT_LEFT|DT_TOP|DT_WORDBREAK|DT_EDITCONTROL|DT_NOPREFIX);
+        } else {
+          UINT fmt=DT_VCENTER|DT_SINGLELINE;
+          if(i==0) fmt|=DT_CENTER;
+          else{ fmt|=DT_RIGHT; tr.right-=pad; }
+          DrawTextW(dc,cols[i].c_str(),-1,&tr,fmt);
+        }
         x+=cw[i];
       }
-      y+=rowH;
+      y+=rh;
     };
     newPage(true);
     int alt=0;
@@ -1436,7 +1616,7 @@ static void DoView(HWND hwnd){
   }
 }
 static void DoDelete(HWND hwnd){
-  int sel=ListView_GetNextItem(g_hList,-1,LVNI_SELECTED);
+  int sel=g_selRow;
   if(sel<0){ MessageBoxW(hwnd,L"Select an entry row to delete.",L"Daily Cash Entry",MB_ICONINFORMATION); return; }
   if(sel>=(int)g_rowMap.size()||g_rowMap[sel]<0){ MessageBoxW(hwnd,L"The TOTAL row cannot be deleted.",L"Daily Cash Entry",MB_ICONINFORMATION); return; }
   int idx=g_rowMap[sel];
@@ -1465,18 +1645,8 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
       g_btn[BTN_DEL]=MakeBtn(h,L"DELETE",105,C_RED);
       g_btn[BTN_XLS]=MakeBtn(h,L"OPEN EXCEL",106,C_TEAL);
       ShowWindow(g_btn[BTN_MORE],SW_HIDE);
-      g_hList=CreateWindowExW(0,WC_LISTVIEWW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|
-        LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_NOSORTHEADER,
+      g_hList=CreateWindowExW(0,L"DCEList",L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|WS_VSCROLL,
         0,0,10,10,h,(HMENU)200,g_hInst,nullptr);
-      ListView_SetExtendedListViewStyle(g_hList,LVS_EX_FULLROWSELECT|LVS_EX_GRIDLINES|LVS_EX_DOUBLEBUFFER);
-      SendMessageW(g_hList,WM_SETFONT,(WPARAM)g_font,TRUE);
-      const wchar_t* cols[6]={L"DATE",L"NAME",L"AMOUNT",L"EXP",L"SWIPE / QR",L"CASH PAID"};
-      for(int i=0;i<6;i++){
-        LVCOLUMNW c{}; c.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT;
-        c.fmt=(i>=2)?LVCFMT_RIGHT:LVCFMT_LEFT;
-        c.cx=S(100); c.pszText=(LPWSTR)cols[i];
-        ListView_InsertColumn(g_hList,i,&c);
-      }
       RefreshList(h); Layout(h);
       SetTimer(h,1,15000,nullptr);
       InitAd(h); Layout(h);
@@ -1692,6 +1862,10 @@ int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR,int nShow){
   wv.lpfnWndProc=ViewProc; wv.hInstance=hInst; wv.hCursor=LoadCursorW(nullptr,IDC_ARROW);
   wv.hIcon=g_hIcon; wv.hbrBackground=g_brDlg; wv.lpszClassName=L"DCEViewDlg";
   RegisterClassW(&wv);
+  WNDCLASSW wl{};
+  wl.lpfnWndProc=ListProc; wl.hInstance=hInst; wl.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+  wl.lpszClassName=L"DCEList";
+  RegisterClassW(&wl);
   RECT wa; SystemParametersInfoW(SPI_GETWORKAREA,0,&wa,0);
   int W=S(1020),Hh=S(830);
   int maxH=(wa.bottom-wa.top)-S(30); if(Hh>maxH) Hh=maxH;
