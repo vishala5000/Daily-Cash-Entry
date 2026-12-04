@@ -1,0 +1,77 @@
+
+name: Build Daily Cash Entry
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile universal 32-bit app (MSVC, static CRT, Win7+)
+        shell: cmd
+        run: |
+          @echo off
+          for /f "usebackq tokens=*" %%i in (`"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          if not defined VSDIR (echo Visual Studio not found & exit /b 1)
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars32.bat"
+          mkdir build 2>nul
+          rc /nologo /I . /fo build\app.res src\app.rc
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++17 /O2 /MT /EHsc /arch:IA32 /W3 /DUNICODE /D_UNICODE /D_WIN32_WINNT=0x0601 /DWINVER=0x0601 /D_CRT_SECURE_NO_WARNINGS /Fobuild\ src\app.cpp build\app.res /Febuild\DailyCashEntry.exe /link /SUBSYSTEM:WINDOWS,6.00 /LARGEADDRESSAWARE /ENTRY:wWinMainCRTStartup
+          if errorlevel 1 exit /b 1
+
+      - name: Build installer (NSIS)
+        shell: pwsh
+        run: |
+          $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) { $makensis = "$env:ProgramFiles\NSIS\makensis.exe" }
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+            $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          }
+          if (-not (Test-Path $makensis)) { throw "makensis not found" }
+          & $makensis /V3 installer.nsi
+          if ($LASTEXITCODE -ne 0) { throw "NSIS failed" }
+
+      - name: Package Installer + Portable into ONE zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist, dist\Portable | Out-Null
+          Copy-Item DailyCashEntry-Setup.exe dist\
+          Copy-Item build\DailyCashEntry.exe dist\Portable\
+          @"
+          DAILY CASH ENTRY - PORTABLE
+          ===========================
+          1. Copy this Portable folder to any writable location (USB, Desktop, D:\, etc.)
+          2. Run DailyCashEntry.exe - no installation needed.
+          3. Your data file DailyCashEntry.xlsx is created and auto-saved
+             right next to the exe.
+          Works on Windows 7 / 8 / 8.1 / 10 / 11 (32-bit and 64-bit).
+          "@ | Set-Content dist\Portable\README.txt -Encoding UTF8
+          @"
+          DAILY CASH ENTRY - PACKAGE
+          ==========================
+          DailyCashEntry-Setup.exe  -> Installable version (per-user, no admin needed,
+                                       creates Start Menu + Desktop shortcuts + uninstaller)
+          Portable\DailyCashEntry.exe -> Same app, portable version.
+          Both store all entries in ONE Excel file: DailyCashEntry.xlsx (next to the exe).
+          "@ | Set-Content dist\README.txt -Encoding UTF8
+          Compress-Archive -Path dist\* -DestinationPath DailyCashEntry-Windows-Universal.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DailyCashEntry-Windows-Universal
+          path: DailyCashEntry-Windows-Universal.zip
+
+      - name: Publish Release with the ZIP
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v1.0.${{ github.run_number }}.${{ github.run_attempt }}"
+          gh release create $tag DailyCashEntry-Windows-Universal.zip --title "Daily Cash Entry v1.0 (build ${{ github.run_number }})" --notes "Universal Windows app - Windows 7/8/8.1/10/11, 32-bit and 64-bit. ZIP contains the Installer and the Portable version."

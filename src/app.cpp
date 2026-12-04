@@ -1,0 +1,1410 @@
+
+// ===========================================================================
+//  DAILY CASH ENTRY - universal Win32 C++ application (x86, Windows 7 -> 11)
+//  Pure Win32 + GDI. No external dependencies. Reads/writes real .xlsx.
+// ===========================================================================
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <commctrl.h>
+#include <commdlg.h>
+#include <shlobj.h>
+#include <winspool.h>
+#include <string>
+#include <vector>
+#include <map>
+#include <memory>
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <cctype>
+#include <cmath>
+#include <stdexcept>
+#pragma comment(lib,"user32.lib")
+#pragma comment(lib,"gdi32.lib")
+#pragma comment(lib,"comctl32.lib")
+#pragma comment(lib,"comdlg32.lib")
+#pragma comment(lib,"shell32.lib")
+#pragma comment(lib,"msimg32.lib")
+#pragma comment(lib,"winspool.lib")
+
+typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
+
+// --------------------------- basic helpers --------------------------------
+static std::wstring A2W(const std::string& s){
+  if(s.empty()) return L"";
+  int n=MultiByteToWideChar(CP_UTF8,0,s.data(),(int)s.size(),nullptr,0);
+  std::wstring w(n,0); MultiByteToWideChar(CP_UTF8,0,s.data(),(int)s.size(),&w[0],n); return w;
+}
+static std::string W2A(const std::wstring& w){
+  if(w.empty()) return "";
+  int n=WideCharToMultiByte(CP_UTF8,0,w.data(),(int)w.size(),nullptr,0,nullptr,nullptr);
+  std::string s(n,0); WideCharToMultiByte(CP_UTF8,0,w.data(),(int)w.size(),&s[0],n,nullptr,nullptr); return s;
+}
+static std::wstring Trim(std::wstring s){
+  size_t a=s.find_first_not_of(L" \t\r\n"); if(a==std::wstring::npos) return L"";
+  size_t b=s.find_last_not_of(L" \t\r\n"); return s.substr(a,b-a+1);
+}
+static std::wstring FmtMoney(double v){
+  bool neg=v<-0.004; long long cents=(long long)llround(fabs(v)*100.0);
+  wchar_t buf[64];
+  if(cents%100) swprintf(buf,64,L"%.2f",(double)(cents/100.0));
+  else swprintf(buf,64,L"%lld",cents/100);
+  std::wstring s=buf; size_t dot=s.find(L'.'); size_t ei=(dot==std::wstring::npos)?s.size():dot;
+  size_t i=ei; while(i>3){ i-=3; s.insert(i,1,L','); }
+  return neg? L"-"+s : s;
+}
+static std::wstring PlainNum(double v){
+  wchar_t buf[64]; swprintf(buf,64,L"%.2f",v); std::wstring s=buf;
+  while(!s.empty()&&s.back()==L'0') s.pop_back();
+  if(!s.empty()&&s.back()==L'.') s.pop_back();
+  if(s.empty()||s==L"-") s=L"0"; return s;
+}
+static bool ParseMoney(const std::wstring& in,double& out){
+  std::wstring c; for(wchar_t ch:in){ if(ch==L','||ch==L' '||ch==L'\t'||ch==L'$'||ch==0x20B9) continue; c+=ch; }
+  if(c.empty()) return false;
+  wchar_t* e=nullptr; double d=wcstod(c.c_str(),&e);
+  if(e==c.c_str()||*e!=0||!std::isfinite(d)) return false;
+  out=d; return true;
+}
+static std::wstring TodayStr(){
+  SYSTEMTIME st; GetLocalTime(&st); wchar_t b[16];
+  swprintf(b,16,L"%02d/%02d/%04d",st.wDay,st.wMonth,st.wYear); return b;
+}
+static std::wstring NowTime(){
+  SYSTEMTIME st; GetLocalTime(&st); wchar_t b[16];
+  swprintf(b,16,L"%02d:%02d",st.wHour,st.wMinute); return b;
+}
+static int DateKey(const std::wstring& s){
+  int d=0,m=0,y=0; if(swscanf(s.c_str(),L"%d/%d/%d",&d,&m,&y)==3) return y*10000+m*100+d; return 0;
+}
+static bool NormDate(const std::wstring& in,std::wstring& out){
+  int d=0,m=0,y=0; if(swscanf(in.c_str(),L"%d/%d/%d",&d,&m,&y)!=3) return false;
+  if(d<1||d>31||m<1||m>12||y<1900||y>2200) return false;
+  wchar_t b[16]; swprintf(b,16,L"%02d/%02d/%04d",d,m,y); out=b; return true;
+}
+static std::wstring SerialToDate(double ser){
+  if(ser<2||ser>2958465) return L"";
+  SYSTEMTIME base{}; base.wYear=1899; base.wMonth=12; base.wDay=30;
+  FILETIME ft; if(!SystemTimeToFileTime(&base,&ft)) return L"";
+  ULARGE_INTEGER u; u.LowPart=ft.dwLowDateTime; u.HighPart=ft.dwHighDateTime;
+  long long days=(long long)llround(ser); if(days<61) days+=1;
+  u.QuadPart+=(ULONGLONG)days*864000000000ULL;
+  ft.dwLowDateTime=u.LowPart; ft.dwHighDateTime=u.HighPart;
+  SYSTEMTIME st; if(!FileTimeToSystemTime(&ft,&st)) return L"";
+  wchar_t b[16]; swprintf(b,16,L"%02d/%02d/%04d",st.wDay,st.wMonth,st.wYear); return b;
+}
+static bool IsNumStr(const std::string& s){
+  if(s.empty()) return false; char* e=nullptr; strtod(s.c_str(),&e);
+  return e!=s.c_str()&&*e==0;
+}
+static std::string XmlEsc(const std::string& in){
+  std::string o; o.reserve(in.size());
+  for(unsigned char c:in){
+    if(c<0x20&&c!='\t'&&c!='\n'&&c!='\r') continue;
+    switch(c){ case '&':o+="&amp;";break; case '<':o+="&lt;";break; case '>':o+="&gt;";break;
+      case '"':o+="&quot;";break; case '\'':o+="&apos;";break; default:o+=(char)c; }
+  } return o;
+}
+
+// ------------------------------ CRC32 -------------------------------------
+static u32 crc32(const u8* d,size_t n){
+  static u32 tab[256]; static bool init=false;
+  if(!init){ for(u32 i=0;i<256;i++){ u32 c=i; for(int k=0;k<8;k++) c=(c&1)?0xEDB88320u^(c>>1):(c>>1); tab[i]=c; } init=true; }
+  u32 c=0xFFFFFFFFu; for(size_t i=0;i<n;i++) c=tab[(c^d[i])&0xFF]^(c>>8);
+  return c^0xFFFFFFFFu;
+}
+
+// --------------------------- INFLATE (RFC1951) -----------------------------
+struct BR{
+  const u8* p; size_t n,pos; u32 bb; int bc;
+  BR(const u8* p_,size_t n_):p(p_),n(n_),pos(0),bb(0),bc(0){}
+  int bits(int need){
+    while(bc<need){ if(pos>=n) throw std::runtime_error("zip eof"); bb|=(u32)p[pos++]<<bc; bc+=8; }
+    int v=bb&((1u<<need)-1); bb>>=need; bc-=need; return v;
+  }
+  void align(){ bb=0; bc=0; }
+};
+struct Huff{ short cnt[16]; short sym[288]; };
+static void BuildHuff(Huff& h,const short* len,int n){
+  memset(&h,0,sizeof h);
+  for(int i=0;i<n;i++) h.cnt[len[i]]++;
+  h.cnt[0]=0; int left=1;
+  for(int i=1;i<16;i++){ left<<=1; left-=h.cnt[i]; if(left<0) throw std::runtime_error("bad huff"); }
+  short offs[16]={0};
+  for(int i=1;i<16;i++) offs[i]=(short)(offs[i-1]+h.cnt[i-1]);
+  for(int i=0;i<n;i++) if(len[i]) h.sym[offs[len[i]]++]=(short)i;
+}
+static int DecHuff(BR& br,const Huff& h){
+  int code=0,first=0,index=0;
+  for(int len=1;len<=15;len++){
+    code|=br.bits(1); int c=h.cnt[len];
+    if(code-first<c) return h.sym[index+code-first];
+    index+=c; first=(first+c)<<1; code<<=1;
+  }
+  throw std::runtime_error("bad code");
+}
+static std::vector<u8> Inflate(const u8* src,size_t sn,size_t expected){
+  static const short lb[29]={3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+  static const short le[29]={0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+  static const short db[30]={1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+  static const short de[30]={0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+  std::vector<u8> out; out.reserve(expected);
+  BR br(src,sn);
+  for(;;){
+    int last=br.bits(1), type=br.bits(2);
+    if(type==0){
+      br.align(); if(br.pos+4>sn) throw std::runtime_error("stored");
+      int len=src[br.pos]|(src[br.pos+1]<<8); br.pos+=4;
+      if(br.pos+(size_t)len>sn) throw std::runtime_error("stored len");
+      out.insert(out.end(),src+br.pos,src+br.pos+len); br.pos+=len;
+    } else if(type==1||type==2){
+      Huff lit,dist;
+      if(type==1){
+        short ll[288],dl[30];
+        for(int i=0;i<288;i++) ll[i]=(short)(i<144?8:i<256?9:i<280?7:8);
+        for(int i=0;i<30;i++) dl[i]=5;
+        BuildHuff(lit,ll,288); BuildHuff(dist,dl,30);
+      } else {
+        int nlen=br.bits(5)+257, ndist=br.bits(5)+1, ncode=br.bits(4)+4;
+        static const short ord[19]={16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+        short cl[19]={0};
+        for(int i=0;i<ncode;i++) cl[ord[i]]=(short)br.bits(3);
+        Huff ch; BuildHuff(ch,cl,19);
+        short lens[318]={0}; int i=0,total=nlen+ndist;
+        while(i<total){
+          int s=DecHuff(br,ch);
+          if(s<16) lens[i++]=(short)s;
+          else if(s==16){ if(i==0) throw std::runtime_error("rep"); int prev=lens[i-1]; int rep=3+br.bits(2); while(rep--&&i<total) lens[i++]=(short)prev; }
+          else if(s==17){ int rep=3+br.bits(3); while(rep--&&i<total) lens[i++]=0; }
+          else { int rep=11+br.bits(7); while(rep--&&i<total) lens[i++]=0; }
+        }
+        BuildHuff(lit,lens,nlen); BuildHuff(dist,lens+nlen,ndist);
+      }
+      for(;;){
+        int s=DecHuff(br,lit);
+        if(s<256){ out.push_back((u8)s); }
+        else if(s==256) break;
+        else{
+          s-=257; if(s>=29) throw std::runtime_error("len sym");
+          int len=lb[s]+br.bits(le[s]);
+          int ds=DecHuff(br,dist); if(ds>=30) throw std::runtime_error("dist sym");
+          size_t d=(size_t)db[ds]+br.bits(de[ds]);
+          if(d>out.size()) throw std::runtime_error("dist");
+          size_t start=out.size()-d;
+          for(int k=0;k<len;k++){ u8 v=out[start+k]; out.push_back(v); }
+        }
+        if(out.size()>expected+1024) throw std::runtime_error("overflow");
+      }
+    } else throw std::runtime_error("block type");
+    if(last) break;
+  }
+  return out;
+}
+
+// ------------------------------ ZIP read ----------------------------------
+static u16 rd16(const u8* p){ return (u16)(p[0]|(p[1]<<8)); }
+static u32 rd32(const u8* p){ return (u32)p[0]|((u32)p[1]<<8)|((u32)p[2]<<16)|((u32)p[3]<<24); }
+static std::map<std::string,std::vector<u8>> ReadZip(const std::vector<u8>& f){
+  std::map<std::string,std::vector<u8>> out;
+  size_t n=f.size(); if(n<22) throw std::runtime_error("not zip");
+  size_t e=(size_t)-1;
+  size_t lo=(n>22+65536)?n-22-65536:0;
+  for(size_t i=n-22;;i--){ if(rd32(f.data()+i)==0x06054b50){ e=i; break; } if(i==lo) break; }
+  if(e==(size_t)-1) throw std::runtime_error("no eocd");
+  u16 cnt=rd16(f.data()+e+10); u32 cd=rd32(f.data()+e+16);
+  size_t p=cd;
+  for(int i=0;i<cnt;i++){
+    if(p+46>n||rd32(f.data()+p)!=0x02014b50) throw std::runtime_error("bad cd");
+    u16 method=rd16(f.data()+p+10);
+    u32 csz=rd32(f.data()+p+20), usz=rd32(f.data()+p+24);
+    u16 nl=rd16(f.data()+p+28), el=rd16(f.data()+p+30), cl=rd16(f.data()+p+32);
+    u32 lho=rd32(f.data()+p+42);
+    std::string name((const char*)f.data()+p+46,nl);
+    p+=46+nl+el+cl;
+    if((size_t)lho+30>n||rd32(f.data()+lho)!=0x04034b50) throw std::runtime_error("bad lh");
+    u16 ln=rd16(f.data()+lho+26), le2=rd16(f.data()+lho+28);
+    size_t ds=(size_t)lho+30+ln+le2;
+    if(ds+csz>n) throw std::runtime_error("bad data");
+    const u8* d=f.data()+ds;
+    if(method==0) out[name].assign(d,d+csz);
+    else if(method==8) out[name]=Inflate(d,csz,usz);
+    else throw std::runtime_error("method");
+  }
+  return out;
+}
+
+// ------------------------------ ZIP write ---------------------------------
+static void put16(std::vector<u8>& b,u16 v){ b.push_back(v&255); b.push_back((u8)(v>>8)); }
+static void put32(std::vector<u8>& b,u32 v){ for(int i=0;i<4;i++) b.push_back((u8)(v>>(8*i))); }
+static void putS(std::vector<u8>& b,const std::string& s){ b.insert(b.end(),s.begin(),s.end()); }
+static std::vector<u8> BuildZip(const std::vector<std::pair<std::string,std::string>>& files){
+  SYSTEMTIME st; GetLocalTime(&st);
+  u16 dt=(u16)((st.wHour<<11)|(st.wMinute<<5)|(st.wSecond/2));
+  u16 dd=(u16)(((st.wYear-1980)<<9)|(st.wMonth<<5)|st.wDay);
+  std::vector<u8> b; std::vector<u32> offs; std::vector<u32> crcs;
+  for(auto& f:files){
+    offs.push_back((u32)b.size());
+    u32 crc=crc32((const u8*)f.second.data(),f.second.size()); crcs.push_back(crc);
+    u32 sz=(u32)f.second.size();
+    put32(b,0x04034b50); put16(b,20); put16(b,0); put16(b,0); put16(b,dt); put16(b,dd);
+    put32(b,crc); put32(b,sz); put32(b,sz); put16(b,(u16)f.first.size()); put16(b,0);
+    putS(b,f.first); putS(b,f.second);
+  }
+  u32 cdoff=(u32)b.size();
+  for(size_t i=0;i<files.size();i++){
+    u32 sz=(u32)files[i].second.size();
+    put32(b,0x02014b50); put16(b,20); put16(b,20); put16(b,0); put16(b,0); put16(b,dt); put16(b,dd);
+    put32(b,crcs[i]); put32(b,sz); put32(b,sz); put16(b,(u16)files[i].first.size());
+    put16(b,0); put16(b,0); put16(b,0); put16(b,0); put32(b,0); put32(b,offs[i]);
+    putS(b,files[i].first);
+  }
+  u32 cdsz=(u32)b.size()-cdoff;
+  put32(b,0x06054b50); put16(b,0); put16(b,0); put16(b,(u16)files.size()); put16(b,(u16)files.size());
+  put32(b,cdsz); put32(b,cdoff); put16(b,0);
+  return b;
+}
+static bool WriteBuf(const std::wstring& path,const std::vector<u8>& b){
+  HANDLE h=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+  if(h==INVALID_HANDLE_VALUE) return false;
+  size_t off=0; bool ok=true;
+  while(off<b.size()){
+    DWORD w=0; DWORD chunk=(DWORD)std::min<size_t>(b.size()-off,1<<20);
+    if(!WriteFile(h,b.data()+off,chunk,&w,nullptr)||w==0){ ok=false; break; }
+    off+=w;
+  }
+  CloseHandle(h); return ok;
+}
+static bool ReadFileBytes(const std::wstring& path,std::vector<u8>& out){
+  HANDLE h=CreateFileW(path.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);
+  if(h==INVALID_HANDLE_VALUE) return false;
+  LARGE_INTEGER sz; sz.QuadPart=0; GetFileSizeEx(h,&sz);
+  out.resize((size_t)sz.QuadPart);
+  size_t off=0; bool ok=true;
+  while(off<out.size()){
+    DWORD r=0; DWORD chunk=(DWORD)std::min<size_t>(out.size()-off,1<<20);
+    if(!ReadFile(h,out.data()+off,chunk,&r,nullptr)){ ok=false; break; }
+    if(r==0) break; off+=r;
+  }
+  CloseHandle(h); return ok;
+}
+
+// ------------------------------ mini XML ----------------------------------
+struct XNode{
+  std::string name;
+  std::vector<std::pair<std::string,std::string>> attrs;
+  std::vector<std::unique_ptr<XNode>> kids;
+  std::string text;
+};
+static std::string Local(const std::string& n){ size_t p=n.find(':'); return p==std::string::npos?n:n.substr(p+1); }
+static std::string Attr(const XNode& n,const char* k){
+  for(auto& a:n.attrs) if(Local(a.first)==k) return a.second; return "";
+}
+static const XNode* FindChild(const XNode& n,const char* k){
+  for(auto& c:n.kids) if(Local(c->name)==k) return c.get(); return nullptr;
+}
+static std::string GatherText(const XNode& n){
+  if(Local(n.name)=="rPh") return "";
+  std::string r=n.text;
+  for(auto& k:n.kids) r+=GatherText(*k);
+  return r;
+}
+static void Utf8Append(std::string& o,unsigned int cp){
+  if(cp<0x80) o+=(char)cp;
+  else if(cp<0x800){ o+=(char)(0xC0|(cp>>6)); o+=(char)(0x80|(cp&63)); }
+  else if(cp<0x10000){ o+=(char)(0xE0|(cp>>12)); o+=(char)(0x80|((cp>>6)&63)); o+=(char)(0x80|(cp&63)); }
+  else { o+=(char)(0xF0|(cp>>18)); o+=(char)(0x80|((cp>>12)&63)); o+=(char)(0x80|((cp>>6)&63)); o+=(char)(0x80|(cp&63)); }
+}
+static std::string XmlDecode(const std::string& s){
+  std::string o; o.reserve(s.size());
+  for(size_t i=0;i<s.size();i++){
+    if(s[i]!='&'){ o+=s[i]; continue; }
+    size_t sc=s.find(';',i);
+    if(sc==std::string::npos||sc-i>12){ o+='&'; continue; }
+    std::string ent=s.substr(i+1,sc-i-1);
+    if(ent=="amp") o+='&'; else if(ent=="lt") o+='<'; else if(ent=="gt") o+='>';
+    else if(ent=="quot") o+='"'; else if(ent=="apos") o+='\'';
+    else if(!ent.empty()&&ent[0]=='#'){
+      unsigned int cp=0;
+      if(ent.size()>1&&(ent[1]=='x'||ent[1]=='X')) cp=(unsigned int)strtoul(ent.c_str()+2,nullptr,16);
+      else cp=(unsigned int)strtoul(ent.c_str()+1,nullptr,10);
+      if(cp) Utf8Append(o,cp);
+    } else { o+='&'; o+=ent; o+=';'; }
+    i=sc;
+  }
+  return o;
+}
+static XNode ParseXml(const std::string& s){
+  XNode root; root.name="#root";
+  std::vector<XNode*> stack; stack.push_back(&root);
+  size_t i=0,n=s.size();
+  if(n>=3&&(u8)s[0]==0xEF&&(u8)s[1]==0xBB&&(u8)s[2]==0xBF) i=3;
+  while(i<n){
+    if(s[i]!='<'){
+      size_t j=s.find('<',i); if(j==std::string::npos) j=n;
+      stack.back()->text+=XmlDecode(s.substr(i,j-i)); i=j; continue;
+    }
+    if(s.compare(i,4,"<!--")==0){ size_t j=s.find("-->",i); if(j==std::string::npos) break; i=j+3; continue; }
+    if(s.compare(i,2,"<?")==0){ size_t j=s.find("?>",i); if(j==std::string::npos) break; i=j+2; continue; }
+    if(s.compare(i,9,"<![CDATA[")==0){ size_t j=s.find("]]>",i); if(j==std::string::npos) break; stack.back()->text+=s.substr(i+9,j-i-9); i=j+3; continue; }
+    if(s.compare(i,2,"</")==0){ size_t j=s.find('>',i); if(j==std::string::npos) break; if(stack.size()>1) stack.pop_back(); i=j+1; continue; }
+    if(s.compare(i,2,"<!")==0){ size_t j=s.find('>',i); if(j==std::string::npos) break; i=j+1; continue; }
+    size_t j=i+1;
+    while(j<n&&!isspace((unsigned char)s[j])&&s[j]!='>'&&s[j]!='/') j++;
+    auto nn=std::make_unique<XNode>(); nn->name=s.substr(i+1,j-i-1);
+    i=j; bool self=false;
+    for(;;){
+      while(i<n&&isspace((unsigned char)s[i])) i++;
+      if(i>=n) break;
+      if(s[i]=='/'){ self=true; i+=2; break; }
+      if(s[i]=='>'){ i++; break; }
+      size_t a=i;
+      while(i<n&&s[i]!='='&&!isspace((unsigned char)s[i])&&s[i]!='>'&&s[i]!='/') i++;
+      std::string an=s.substr(a,i-a),av;
+      while(i<n&&isspace((unsigned char)s[i])) i++;
+      if(i<n&&s[i]=='='){
+        i++; while(i<n&&isspace((unsigned char)s[i])) i++;
+        if(i<n&&(s[i]=='"'||s[i]=='\'')){
+          char q=s[i++]; size_t v=i; while(i<n&&s[i]!=q) i++;
+          av=XmlDecode(s.substr(v,i-v)); if(i<n) i++;
+        } else { size_t v=i; while(i<n&&!isspace((unsigned char)s[i])&&s[i]!='>') i++; av=XmlDecode(s.substr(v,i-v)); }
+      }
+      if(!an.empty()) nn->attrs.emplace_back(an,av);
+    }
+    XNode* raw=nn.get();
+    stack.back()->kids.push_back(std::move(nn));
+    if(!self) stack.push_back(raw);
+  }
+  return root;
+}
+
+// ------------------------------ data model --------------------------------
+struct Entry{ std::wstring session,date,name; double amount,exp,swipe,cash; };
+struct Totals{ double a=0,e=0,s=0,c=0; };
+static std::vector<Entry> g_entries;
+static std::wstring g_filePath,g_view,g_today,g_lastSave=L"";
+static bool g_viewAll=false,g_dirty=false,g_saveFailed=false,g_moreVisible=false,g_printing=false;
+
+static std::vector<std::wstring> GroupSessions(){
+  std::vector<std::wstring> order;
+  for(auto& e:g_entries)
+    if(std::find(order.begin(),order.end(),e.session)==order.end()) order.push_back(e.session);
+  return order;
+}
+static int InsertEntry(const Entry& e){
+  for(size_t i=g_entries.size();i>0;i--)
+    if(g_entries[i-1].session==e.session){ g_entries.insert(g_entries.begin()+i,e); return (int)i; }
+  g_entries.push_back(e); return (int)g_entries.size()-1;
+}
+static std::vector<int> CurrentRows(){
+  std::vector<int> r;
+  for(size_t i=0;i<g_entries.size();i++)
+    if(g_viewAll||g_entries[i].session==g_view) r.push_back((int)i);
+  return r;
+}
+static Totals CalcTotals(const std::vector<int>& rows){
+  Totals t; for(int i:rows){ auto& e=g_entries[i]; t.a+=e.amount; t.e+=e.exp; t.s+=e.swipe; t.c+=e.cash; } return t;
+}
+static std::wstring ViewLabel(){ return g_viewAll? L"All Dates" : g_view; }
+
+// ------------------------------ XLSX load ---------------------------------
+static void LoadXlsx(){
+  g_entries.clear();
+  std::vector<u8> bytes;
+  if(!ReadFileBytes(g_filePath,bytes)) return;
+  if(bytes.empty()) return;
+  auto zip=ReadZip(bytes);
+  std::string sheetPath="xl/worksheets/sheet1.xml";
+  if(zip.count("xl/workbook.xml")&&zip.count("xl/_rels/workbook.xml.rels")){
+    XNode wb=ParseXml(std::string((char*)zip["xl/workbook.xml"].data(),zip["xl/workbook.xml"].size()));
+    XNode rels=ParseXml(std::string((char*)zip["xl/_rels/workbook.xml.rels"].data(),zip["xl/_rels/workbook.xml.rels"].size()));
+    const XNode* wbe=FindChild(wb,"workbook");
+    const XNode* sheets=wbe?FindChild(*wbe,"sheets"):nullptr;
+    const XNode* relRoot=FindChild(rels,"Relationships");
+    if(sheets&&relRoot&&!sheets->kids.empty()){
+      const XNode* pick=sheets->kids[0].get();
+      for(auto& sh:sheets->kids) if(Attr(*sh,"name")=="Daily Cash Entry"){ pick=sh.get(); break; }
+      std::string rid=Attr(*pick,"id");
+      for(auto& rel:relRoot->kids){
+        if(Attr(*rel,"Id")==rid){
+          std::string t=Attr(*rel,"Target");
+          if(!t.empty()){
+            if(t[0]=='/') t=t.substr(1);
+            else if(t.compare(0,3,"xl/")!=0) t="xl/"+t;
+            if(zip.count(t)) sheetPath=t;
+          }
+          break;
+        }
+      }
+    }
+  }
+  if(!zip.count(sheetPath)) throw std::runtime_error("sheet missing");
+  std::vector<std::string> ss;
+  if(zip.count("xl/sharedStrings.xml")){
+    XNode sst=ParseXml(std::string((char*)zip["xl/sharedStrings.xml"].data(),zip["xl/sharedStrings.xml"].size()));
+    const XNode* s=FindChild(sst,"sst");
+    if(s) for(auto& si:s->kids) ss.push_back(GatherText(*si));
+  }
+  XNode doc=ParseXml(std::string((char*)zip[sheetPath].data(),zip[sheetPath].size()));
+  const XNode* ws=FindChild(doc,"worksheet");
+  const XNode* sd=ws?FindChild(*ws,"sheetData"):nullptr;
+  if(!sd) return;
+  for(auto& row:sd->kids){
+    if(Local(row->name)!="row") continue;
+    std::map<int,std::string> cells; int next=0;
+    for(auto& c:row->kids){
+      if(Local(c->name)!="c") continue;
+      std::string ref=Attr(*c,"r"); int col=next;
+      if(!ref.empty()){
+        int cc=0; for(char ch:ref){ if(ch>='A'&&ch<='Z') cc=cc*26+(ch-'A'+1); else break; }
+        if(cc>0) col=cc-1;
+      }
+      next=col+1;
+      std::string t=Attr(*c,"t"),val;
+      if(t=="inlineStr"){ const XNode* is=FindChild(*c,"is"); if(is) val=GatherText(*is); }
+      else{
+        const XNode* v=FindChild(*c,"v"); if(v) val=v->text;
+        if(t=="s"){ int idx=atoi(val.c_str()); val=(idx>=0&&idx<(int)ss.size())?ss[idx]:""; }
+      }
+      cells[col]=val;
+    }
+    std::string A=cells[0],B=cells[1],G=cells[6];
+    if(_stricmp(A.c_str(),"DATE")==0) continue;
+    if(_stricmp(B.c_str(),"TOTAL")==0) continue;
+    if(Trim(A2W(B)).empty()) continue;
+    Entry e{};
+    e.name=Trim(A2W(B));
+    e.date=IsNumStr(A)?SerialToDate(atof(A.c_str())):A2W(A);
+    e.session=IsNumStr(G)?SerialToDate(atof(G.c_str())):A2W(G);
+    if(e.date.empty()) e.date=e.session;
+    if(e.session.empty()) e.session=e.date;
+    if(e.date.empty()){ e.date=TodayStr(); e.session=e.date; }
+    e.amount=atof(cells[2].c_str()); e.exp=atof(cells[3].c_str());
+    e.swipe=atof(cells[4].c_str()); e.cash=atof(cells[5].c_str());
+    g_entries.push_back(e);
+  }
+}
+
+// ------------------------------ XLSX save ---------------------------------
+static void ColName(int col,char* out){ out[0]=(char)('A'+col); out[1]=0; }
+static std::string CellStr(int col,int row,int style,const std::string& txt){
+  char cn[4]; ColName(col,cn); char b[512];
+  snprintf(b,512,"<c r=\"%s%d\" s=\"%d\" t=\"inlineStr\"><is><t xml:space=\"preserve\">%s</t></is></c>",cn,row,style,XmlEsc(txt).c_str());
+  return b;
+}
+static std::string CellNum(int col,int row,int styleBase,double v){
+  char cn[4]; ColName(col,cn); char nb[64],b[160];
+  snprintf(nb,64,"%.2f",v);
+  bool isInt=(llround(v*100.0)%100==0);
+  snprintf(b,160,"<c r=\"%s%d\" s=\"%d\"><v>%s</v></c>",cn,row,styleBase+(isInt?0:1),nb);
+  return b;
+}
+static bool SaveXlsx(){
+  std::string sheet;
+  sheet.reserve(65536);
+  sheet="<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+    "<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+    "<cols><col min=\"1\" max=\"1\" width=\"14\" customWidth=\"1\"/>"
+    "<col min=\"2\" max=\"2\" width=\"26\" customWidth=\"1\"/>"
+    "<col min=\"3\" max=\"3\" width=\"14\" customWidth=\"1\"/>"
+    "<col min=\"4\" max=\"4\" width=\"12\" customWidth=\"1\"/>"
+    "<col min=\"5\" max=\"5\" width=\"14\" customWidth=\"1\"/>"
+    "<col min=\"6\" max=\"6\" width=\"14\" customWidth=\"1\"/>"
+    "<col min=\"7\" max=\"7\" width=\"14\" hidden=\"1\"/></cols><sheetData>";
+  int r=1; char rb[64];
+  auto sessions=GroupSessions();
+  if(sessions.empty()){
+    snprintf(rb,64,"<row r=\"%d\">",r++); sheet+=rb;
+    const char* hdr[6]={"DATE","NAME","AMOUNT","EXP","SWIPE","CASH PAID"};
+    for(int c=0;c<6;c++) sheet+=CellStr(c,r-1,1,hdr[c]);
+    sheet+=CellStr(6,r-1,1,"SESSION")+"</row>";
+  }
+  for(auto& ses:sessions){
+    snprintf(rb,64,"<row r=\"%d\">",r++); sheet+=rb;
+    const char* hdr[6]={"DATE","NAME","AMOUNT","EXP","SWIPE","CASH PAID"};
+    for(int c=0;c<6;c++) sheet+=CellStr(c,r-1,1,hdr[c]);
+    sheet+=CellStr(6,r-1,1,"SESSION")+"</row>";
+    Totals t;
+    for(auto& e:g_entries){
+      if(e.session!=ses) continue;
+      t.a+=e.amount; t.e+=e.exp; t.s+=e.swipe; t.c+=e.cash;
+      snprintf(rb,64,"<row r=\"%d\">",r++); sheet+=rb;
+      sheet+=CellStr(0,r-1,3,W2A(e.date));
+      sheet+=CellStr(1,r-1,2,W2A(e.name));
+      sheet+=CellNum(2,r-1,4,e.amount);
+      sheet+=CellNum(3,r-1,4,e.exp);
+      sheet+=CellNum(4,r-1,4,e.swipe);
+      sheet+=CellNum(5,r-1,4,e.cash);
+      sheet+=CellStr(6,r-1,2,W2A(e.session))+"</row>";
+    }
+    snprintf(rb,64,"<row r=\"%d\">",r++); sheet+=rb;
+    sheet+=CellStr(0,r-1,6,"")+CellStr(1,r-1,6,"TOTAL");
+    sheet+=CellNum(2,r-1,7,t.a)+CellNum(3,r-1,7,t.e)+CellNum(4,r-1,7,t.s)+CellNum(5,r-1,7,t.c);
+    sheet+=CellStr(6,r-1,6,"")+"</row>";
+    snprintf(rb,64,"<row r=\"%d\"/>",r++); sheet+=rb;
+  }
+  sheet+="</sheetData></worksheet>";
+  std::vector<std::pair<std::string,std::string>> parts;
+  parts.push_back({"[Content_Types].xml",
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+    "<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">"
+    "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
+    "<Default Extension=\"xml\" ContentType=\"application/xml\"/>"
+    "<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>"
+    "<Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"
+    "<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>"
+    "</Types>"});
+  parts.push_back({"_rels/.rels",
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+    "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>"
+    "</Relationships>"});
+  parts.push_back({"xl/workbook.xml",
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+    "<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+    "<sheets><sheet name=\"Daily Cash Entry\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>"});
+  parts.push_back({"xl/_rels/workbook.xml.rels",
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+    "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+    "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>"
+    "<Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"
+    "</Relationships>"});
+  parts.push_back({"xl/styles.xml",
+    "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+    "<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"
+    "<numFmts count=\"2\"><numFmt numFmtId=\"164\" formatCode=\"#,##0\"/><numFmt numFmtId=\"165\" formatCode=\"#,##0.00\"/></numFmts>"
+    "<fonts count=\"3\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font>"
+    "<font><b/><sz val=\"11\"/><color rgb=\"FFFFFFFF\"/><name val=\"Calibri\"/></font>"
+    "<font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>"
+    "<fills count=\"4\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill>"
+    "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF312E81\"/><bgColor indexed=\"64\"/></patternFill></fill>"
+    "<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFEF3C7\"/><bgColor indexed=\"64\"/></patternFill></fill></fills>"
+    "<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border>"
+    "<border><left style=\"thin\"><color rgb=\"FF94A3B8\"/></left><right style=\"thin\"><color rgb=\"FF94A3B8\"/></right>"
+    "<top style=\"thin\"><color rgb=\"FF94A3B8\"/></top><bottom style=\"thin\"><color rgb=\"FF94A3B8\"/></bottom><diagonal/></border></borders>"
+    "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>"
+    "<cellXfs count=\"9\">"
+    "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"
+    "<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"
+    "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\"/>"
+    "<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\"/></xf>"
+    "<xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>"
+    "<xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>"
+    "<xf numFmtId=\"0\" fontId=\"2\" fillId=\"3\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\"/>"
+    "<xf numFmtId=\"164\" fontId=\"2\" fillId=\"3\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>"
+    "<xf numFmtId=\"165\" fontId=\"2\" fillId=\"3\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\"/></xf>"
+    "</cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"});
+  parts.push_back({"xl/worksheets/sheet1.xml",sheet});
+  auto buf=BuildZip(parts);
+  std::wstring tmp=g_filePath+L".tmp";
+  bool ok=WriteBuf(tmp,buf)&&MoveFileExW(tmp.c_str(),g_filePath.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
+  if(ok){ g_dirty=false; g_saveFailed=false; g_lastSave=NowTime(); }
+  else{
+    g_dirty=true; g_saveFailed=true;
+    std::wstring rec=g_filePath+L";recovery.xlsx";
+    rec=g_filePath.substr(0,g_filePath.size()-5)+L"_recovery.xlsx";
+    WriteBuf(rec,buf);
+  }
+  return ok;
+}
+
+// ------------------------------ UI globals --------------------------------
+static HINSTANCE g_hInst; static HWND g_hMain=nullptr,g_hList=nullptr;
+static HWND g_btn[6]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};
+static const int BTN_ADD=0,BTN_MORE=1,BTN_VIEW=2,BTN_PRINT=3,BTN_DEL=4,BTN_XLS=5;
+static HFONT g_font=nullptr,g_fontB=nullptr,g_fontBig=nullptr,g_fontTitle=nullptr,g_fontSmall=nullptr;
+static HBRUSH g_brWhite,g_brCash,g_brDlg;
+static HICON g_hIcon=nullptr; static HACCEL g_hAccel=nullptr;
+static int g_dpi=96,g_listTop=0;
+static RECT g_cardRects[4];
+static std::vector<int> g_rowMap;
+static const COLORREF C_BG1=RGB(30,27,75),C_BG2=RGB(49,46,129),C_INDIGO=RGB(79,70,229),
+  C_PINK=RGB(236,72,153),C_GREEN=RGB(16,185,129),C_BLUE=RGB(59,130,246),
+  C_PURPLE=RGB(139,92,246),C_AMBER=RGB(245,158,11),C_RED=RGB(239,68,68),C_TEAL=RGB(20,184,166);
+static int S(int x){ return MulDiv(x,g_dpi,96); }
+static HFONT MakeFont(int pt,bool bold){
+  return CreateFontW(-MulDiv(pt,g_dpi,72),0,0,0,bold?FW_BOLD:FW_NORMAL,0,0,0,
+    DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+}
+static COLORREF Mix(COLORREF a,COLORREF b,double t){
+  return RGB((int)(GetRValue(a)*(1-t)+GetRValue(b)*t),(int)(GetGValue(a)*(1-t)+GetGValue(b)*t),(int)(GetBValue(a)*(1-t)+GetBValue(b)*t));
+}
+static COLORREF BgAt(int y,int H){
+  double t=H>0?std::min(1.0,std::max(0.0,(double)y/H)):0; return Mix(C_BG1,C_BG2,t);
+}
+static std::wstring GetText(HWND h){ wchar_t b[512]; GetWindowTextW(h,b,512); return b; }
+
+// --------------------------- colorful buttons ------------------------------
+struct BtnInfo{ COLORREF base; bool hover; bool tracking; };
+static LRESULT CALLBACK BtnProc(HWND h,UINT m,WPARAM w,LPARAM l,UINT_PTR,DWORD_PTR){
+  BtnInfo* bi=(BtnInfo*)GetWindowLongPtrW(h,GWLP_USERDATA);
+  switch(m){
+    case WM_MOUSEMOVE:
+      if(bi){
+        if(!bi->tracking){ TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,h,0}; TrackMouseEvent(&t); bi->tracking=true; }
+        if(!bi->hover){ bi->hover=true; InvalidateRect(h,nullptr,FALSE); }
+      } break;
+    case WM_MOUSELEAVE:
+      if(bi){ bi->hover=false; bi->tracking=false; InvalidateRect(h,nullptr,FALSE); } break;
+    case WM_NCDESTROY:
+      if(bi){ delete bi; SetWindowLongPtrW(h,GWLP_USERDATA,0); }
+      RemoveWindowSubclass(h,BtnProc,1); break;
+  }
+  return DefSubclassProc(h,m,w,l);
+}
+static HWND MakeBtn(HWND parent,const wchar_t* text,int id,COLORREF base){
+  HWND h=CreateWindowExW(0,L"BUTTON",text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,
+    0,0,10,10,parent,(HMENU)(INT_PTR)id,g_hInst,nullptr);
+  BtnInfo* bi=new BtnInfo{base,false,false};
+  SetWindowLongPtrW(h,GWLP_USERDATA,(LONG_PTR)bi);
+  SetWindowSubclass(h,BtnProc,1,0);
+  SendMessageW(h,WM_SETFONT,(WPARAM)g_fontB,TRUE);
+  return h;
+}
+static void PaintBtn(LPDRAWITEMSTRUCT dis,COLORREF bgTop,COLORREF bgBot){
+  BtnInfo* bi=(BtnInfo*)GetWindowLongPtrW(dis->hwndItem,GWLP_USERDATA);
+  COLORREF base=bi?bi->base:C_BLUE;
+  bool disabled=(dis->itemState&ODS_DISABLED)!=0;
+  COLORREF c=disabled?RGB(71,85,105):(dis->itemState&ODS_SELECTED)?Mix(base,RGB(0,0,0),0.25):
+    (bi&&bi->hover)?Mix(base,RGB(255,255,255),0.18):base;
+  HDC dc=dis->hDC; RECT rc=dis->rcItem;
+  if(bgTop==bgBot){ HBRUSH b=CreateSolidBrush(bgTop); FillRect(dc,&rc,b); DeleteObject(b); }
+  else GradientRect(dc,rc.left,rc.top,rc.right,rc.bottom,bgTop,bgBot,GRADIENT_FILL_RECT_V);
+  HBRUSH br=CreateSolidBrush(c); HPEN pen=CreatePen(PS_SOLID,1,c);
+  HGDIOBJ ob=SelectObject(dc,br),op=SelectObject(dc,pen);
+  RoundRect(dc,rc.left,rc.top,rc.right,rc.bottom,S(12),S(12));
+  SelectObject(dc,ob); SelectObject(dc,op); DeleteObject(br); DeleteObject(pen);
+  wchar_t txt[128]; GetWindowTextW(dis->hwndItem,txt,128);
+  SetBkMode(dc,TRANSPARENT);
+  SetTextColor(dc,disabled?RGB(148,163,184):RGB(255,255,255));
+  HGDIOBJ of=SelectObject(dc,g_fontB);
+  RECT tr=rc; tr.bottom-=S(2);
+  DrawTextW(dc,txt,-1,&tr,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+  SelectObject(dc,of);
+  if(dis->itemState&ODS_FOCUS){ RECT fr=rc; InflateRect(&fr,-S(4),-S(4)); DrawFocusRect(dc,&fr); }
+}
+
+// ------------------------------ main layout --------------------------------
+static void Layout(HWND hwnd){
+  if(!g_hList) return;
+  RECT cr; GetClientRect(hwnd,&cr);
+  int W=cr.right,H=cr.bottom;
+  int x=S(16);
+  auto place=[&](HWND hh,int wl){
+    if(!hh||!IsWindowVisible(hh)) return;
+    MoveWindow(hh,x,S(98),S(wl),S(38),TRUE); x+=S(wl)+S(10);
+  };
+  place(g_btn[BTN_ADD],150); place(g_btn[BTN_MORE],120); place(g_btn[BTN_VIEW],120);
+  place(g_btn[BTN_PRINT],110); place(g_btn[BTN_DEL],110); place(g_btn[BTN_XLS],140);
+  int gap=S(12),cw=(W-S(32)-3*gap)/4;
+  for(int i=0;i<4;i++){
+    int l=S(16)+i*(cw+gap);
+    g_cardRects[i]={l,S(150),l+cw,S(150)+S(76)};
+  }
+  g_listTop=S(262);
+  int lw=W-S(32),lh=H-S(44)-g_listTop;
+  MoveWindow(g_hList,S(16),g_listTop,lw,lh>0?lh:0,TRUE);
+  const int pct[6]={14,26,15,12,15,18};
+  for(int i=0;i<6;i++) ListView_SetColumnWidth(g_hList,i,MulDiv(lw,pct[i],100));
+  InvalidateRect(hwnd,nullptr,FALSE);
+}
+static void RefreshList(HWND hwnd){
+  auto rows=CurrentRows(); Totals t=CalcTotals(rows);
+  ListView_DeleteAllItems(g_hList);
+  g_rowMap.clear();
+  int r=0;
+  for(int idx:rows){
+    auto& e=g_entries[idx];
+    LVITEMW it{}; it.mask=LVIF_TEXT; it.iItem=r; it.pszText=(LPWSTR)e.date.c_str();
+    ListView_InsertItem(g_hList,&it);
+    ListView_SetItemText(g_hList,r,1,(LPWSTR)e.name.c_str());
+    std::wstring a=FmtMoney(e.amount),ex=FmtMoney(e.exp),sw=FmtMoney(e.swipe),ca=FmtMoney(e.cash);
+    ListView_SetItemText(g_hList,r,2,(LPWSTR)a.c_str());
+    ListView_SetItemText(g_hList,r,3,(LPWSTR)ex.c_str());
+    ListView_SetItemText(g_hList,r,4,(LPWSTR)sw.c_str());
+    ListView_SetItemText(g_hList,r,5,(LPWSTR)ca.c_str());
+    g_rowMap.push_back(idx); r++;
+  }
+  if(!rows.empty()){
+    LVITEMW it{}; it.mask=LVIF_TEXT; it.iItem=r; it.pszText=(LPWSTR)L"";
+    ListView_InsertItem(g_hList,&it);
+    ListView_SetItemText(g_hList,r,1,(LPWSTR)L"TOTAL");
+    std::wstring a=FmtMoney(t.a),ex=FmtMoney(t.e),sw=FmtMoney(t.s),ca=FmtMoney(t.c);
+    ListView_SetItemText(g_hList,r,2,(LPWSTR)a.c_str());
+    ListView_SetItemText(g_hList,r,3,(LPWSTR)ex.c_str());
+    ListView_SetItemText(g_hList,r,4,(LPWSTR)sw.c_str());
+    ListView_SetItemText(g_hList,r,5,(LPWSTR)ca.c_str());
+    g_rowMap.push_back(-1);
+  }
+  bool has=false;
+  if(!g_viewAll) for(auto& e:g_entries) if(e.session==g_view){ has=true; break; }
+  g_moreVisible=has;
+  ShowWindow(g_btn[BTN_MORE],has?SW_SHOW:SW_HIDE);
+  Layout(hwnd);
+}
+static void SelectEntryRow(int entryIdx){
+  for(size_t i=0;i<g_rowMap.size();i++)
+    if(g_rowMap[i]==entryIdx){
+      ListView_SetItemState(g_hList,(int)i,LVIS_SELECTED|LVIS_FOCUSED,LVIS_SELECTED|LVIS_FOCUSED);
+      ListView_EnsureVisible(g_hList,(int)i,FALSE); break;
+    }
+}
+
+// ------------------------------ entry dialog -------------------------------
+struct EntryDlg{
+  HWND hDate,hName,hAmount,hExp,hSwipe,hCash,hHint;
+  Entry* out; std::wstring title,defDate;
+  bool ok,done,updating;
+};
+static void RecalcCash(EntryDlg* d){
+  if(d->updating) return;
+  double a=0,e=0,s=0;
+  ParseMoney(GetText(d->hAmount),a); ParseMoney(GetText(d->hExp),e); ParseMoney(GetText(d->hSwipe),s);
+  d->updating=true;
+  SetWindowTextW(d->hCash,PlainNum(a-e-s).c_str());
+  d->updating=false;
+}
+static void EntrySave(EntryDlg* d,HWND hwnd){
+  std::wstring name=Trim(GetText(d->hName));
+  if(name.empty()){ MessageBoxW(hwnd,L"Please enter the operator name.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hName); return; }
+  std::wstring date;
+  if(!NormDate(Trim(GetText(d->hDate)),date)){ MessageBoxW(hwnd,L"Date must be dd/mm/yyyy (example: 04/12/2026).",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hDate); return; }
+  double a=0,e=0,s=0,c=0;
+  if(!ParseMoney(Trim(GetText(d->hAmount)),a)){ MessageBoxW(hwnd,L"Please enter a valid Amount.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hAmount); return; }
+  std::wstring se=Trim(GetText(d->hExp)),sw=Trim(GetText(d->hSwipe)),sc=Trim(GetText(d->hCash));
+  if(!se.empty()&&!ParseMoney(se,e)){ MessageBoxW(hwnd,L"Expense is not a valid number.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hExp); return; }
+  if(!sw.empty()&&!ParseMoney(sw,s)){ MessageBoxW(hwnd,L"Swipe / QR is not a valid number.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hSwipe); return; }
+  if(sc.empty()) c=a-e-s;
+  else if(!ParseMoney(sc,c)){ MessageBoxW(hwnd,L"Cash Paid is not a valid number.",L"Daily Cash Entry",MB_ICONWARNING); SetFocus(d->hCash); return; }
+  d->out->date=date; d->out->name=name; d->out->amount=a; d->out->exp=e; d->out->swipe=s; d->out->cash=c;
+  d->ok=true; d->done=true;
+}
+static LRESULT CALLBACK EntryProc(HWND h,UINT m,WPARAM w,LPARAM l){
+  EntryDlg* d=(EntryDlg*)GetWindowLongPtrW(h,GWLP_USERDATA);
+  switch(m){
+    case WM_CREATE:{
+      CREATESTRUCTW* cs=(CREATESTRUCTW*)l;
+      d=(EntryDlg*)cs->lpCreateParams;
+      SetWindowLongPtrW(h,GWLP_USERDATA,(LONG_PTR)d);
+      RECT cr; GetClientRect(h,&cr); int W=cr.right;
+      d->updating=true;
+      const wchar_t* labels[6]={L"DATE (DD/MM/YYYY)",L"OPERATOR NAME",L"AMOUNT",L"EXPENSE",L"SWIPE / QR",L"CASH PAID (AUTO - EDITABLE)"};
+      HWND edits[6]={nullptr,nullptr,nullptr,nullptr,nullptr,nullptr};
+      for(int i=0;i<6;i++){
+        int y=S(68)+i*S(62);
+        HWND st=CreateWindowExW(0,L"STATIC",labels[i],WS_CHILD|WS_VISIBLE|SS_LEFT,
+          S(20),y,W-S(40),S(16),h,(HMENU)(INT_PTR)(30+i),g_hInst,nullptr);
+        SendMessageW(st,WM_SETFONT,(WPARAM)g_fontB,TRUE);
+        edits[i]=CreateWindowExW(0,L"EDIT",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|WS_TABSTOP|ES_AUTOHSCROLL,
+          S(20),y+S(20),W-S(40),S(28),h,(HMENU)(INT_PTR)(10+i),g_hInst,nullptr);
+        SendMessageW(edits[i],WM_SETFONT,(WPARAM)g_font,TRUE);
+        SendMessageW(edits[i],EM_SETLIMITTEXT,i==1?64:(i==0?10:16),0);
+      }
+      d->hDate=edits[0]; d->hName=edits[1]; d->hAmount=edits[2];
+      d->hExp=edits[3]; d->hSwipe=edits[4]; d->hCash=edits[5];
+      SetWindowTextW(d->hDate,d->defDate.c_str());
+      SetWindowTextW(d->hExp,L"0"); SetWindowTextW(d->hSwipe,L"0"); SetWindowTextW(d->hCash,L"0");
+      d->hHint=CreateWindowExW(0,L"STATIC",L"Auto: Amount - Expense - Swipe. You can edit it.",
+        WS_CHILD|WS_VISIBLE|SS_LEFT,S(20),S(434),W-S(40),S(16),h,(HMENU)40,g_hInst,nullptr);
+      SendMessageW(d->hHint,WM_SETFONT,(WPARAM)g_fontSmall,TRUE);
+      MakeBtn(h,L"SAVE ENTRY",1,C_GREEN);
+      MakeBtn(h,L"CANCEL",2,RGB(100,116,139));
+      MoveWindow(GetDlgItem(h,1),W-S(20)-S(110)-S(10)-S(140),S(462),S(140),S(36),TRUE);
+      MoveWindow(GetDlgItem(h,2),W-S(20)-S(110),S(462),S(110),S(36),TRUE);
+      d->updating=false;
+      return 0;
+    }
+    case WM_PAINT:{
+      PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps);
+      RECT cr; GetClientRect(h,&cr);
+      GradientRect(dc,0,0,cr.right,S(56),C_INDIGO,C_PINK,GRADIENT_FILL_RECT_H);
+      SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(255,255,255));
+      HGDIOBJ of=SelectObject(dc,g_fontBig);
+      RECT tr{S(16),S(12),cr.right-S(16),S(48)};
+      DrawTextW(dc,d?d->title.c_str():L"ADD OPERATOR",-1,&tr,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+      SelectObject(dc,of); EndPaint(h,&ps); return 0;
+    }
+    case WM_CTLCOLORSTATIC:{
+      HDC dc=(HDC)w; SetBkMode(dc,TRANSPARENT);
+      SetTextColor(dc,(HWND)l==(d?d->hHint:nullptr)?RGB(148,163,184):RGB(165,180,252));
+      return (LRESULT)GetStockObject(NULL_BRUSH);
+    }
+    case WM_CTLCOLOREDIT:{
+      HDC dc=(HDC)w; SetTextColor(dc,RGB(15,23,42));
+      if(d&&(HWND)l==d->hCash){ SetBkColor(dc,RGB(236,253,245)); return (LRESULT)g_brCash; }
+      SetBkColor(dc,RGB(255,255,255)); return (LRESULT)g_brWhite;
+    }
+    case WM_DRAWITEM:{
+      PaintBtn((LPDRAWITEMSTRUCT)l,C_BG1,C_BG1); return TRUE;
+    }
+    case WM_COMMAND:{
+      if(!d) break;
+      int id=LOWORD(w),code=HIWORD(w);
+      if(code==EN_CHANGE&&((HWND)l==d->hAmount||(HWND)l==d->hExp||(HWND)l==d->hSwipe)) RecalcCash(d);
+      if(id==1) EntrySave(d,h);
+      if(id==2) d->done=true;
+      return 0;
+    }
+    case WM_CLOSE: if(d) d->done=true; return 0;
+  }
+  return DefWindowProcW(h,m,w,l);
+}
+static bool ShowEntry(HWND parent,const std::wstring& title,const std::wstring& defDate,Entry& out){
+  EntryDlg* d=new EntryDlg{};
+  d->out=&out; d->title=title; d->defDate=defDate;
+  DWORD style=WS_POPUP|WS_CAPTION|WS_SYSMENU;
+  RECT rc{0,0,S(400),S(514)};
+  AdjustWindowRect(&rc,style,FALSE);
+  int w=rc.right-rc.left,h=rc.bottom-rc.top;
+  RECT pr; GetWindowRect(parent,&pr);
+  int x=pr.left+((pr.right-pr.left)-w)/2,y=pr.top+((pr.bottom-pr.top)-h)/2;
+  EnableWindow(parent,FALSE);
+  HWND dlg=CreateWindowExW(WS_EX_DLGMODALFRAME,L"DCEEntryDlg",title.c_str(),style,
+    x,y,w,h,parent,nullptr,g_hInst,d);
+  ShowWindow(dlg,SW_SHOW); UpdateWindow(dlg); SetFocus(d->hName);
+  MSG msg;
+  while(!d->done){
+    INT_PTR r=GetMessageW(&msg,nullptr,0,0);
+    if(r<=0){ if(r==0) PostQuitMessage((int)msg.wParam); break; }
+    if(!IsDialogMessageW(dlg,&msg)){ TranslateMessage(&msg); DispatchMessageW(&msg); }
+  }
+  DestroyWindow(dlg);
+  EnableWindow(parent,TRUE); SetForegroundWindow(parent);
+  bool ok=d->ok; delete d; return ok;
+}
+
+// ------------------------------ view dialog --------------------------------
+struct ViewDlg{
+  HWND hList; std::vector<std::wstring> vals,disp;
+  int sel,initSel; bool ok,done;
+};
+static LRESULT CALLBACK ViewProc(HWND h,UINT m,WPARAM w,LPARAM l){
+  ViewDlg* d=(ViewDlg*)GetWindowLongPtrW(h,GWLP_USERDATA);
+  switch(m){
+    case WM_CREATE:{
+      CREATESTRUCTW* cs=(CREATESTRUCTW*)l;
+      d=(ViewDlg*)cs->lpCreateParams;
+      SetWindowLongPtrW(h,GWLP_USERDATA,(LONG_PTR)d);
+      RECT cr; GetClientRect(h,&cr); int W=cr.right,H=cr.bottom;
+      HWND st=CreateWindowExW(0,L"STATIC",L"SELECT A SAVED DATE TO VIEW:",WS_CHILD|WS_VISIBLE|SS_LEFT,
+        S(20),S(68),W-S(40),S(16),h,(HMENU)30,g_hInst,nullptr);
+      SendMessageW(st,WM_SETFONT,(WPARAM)g_fontB,TRUE);
+      d->hList=CreateWindowExW(0,L"LISTBOX",L"",WS_CHILD|WS_VISIBLE|WS_BORDER|WS_TABSTOP|WS_VSCROLL|LBS_NOTIFY|LBS_HASSTRINGS,
+        S(20),S(92),W-S(40),H-S(92)-S(70),h,(HMENU)20,g_hInst,nullptr);
+      SendMessageW(d->hList,WM_SETFONT,(WPARAM)g_font,TRUE);
+      for(auto& s:d->disp) SendMessageW(d->hList,LB_ADDSTRING,0,(LPARAM)s.c_str());
+      SendMessageW(d->hList,LB_SETCURSEL,d->initSel,0);
+      MakeBtn(h,L"VIEW",1,C_PURPLE);
+      MakeBtn(h,L"CANCEL",2,RGB(100,116,139));
+      MoveWindow(GetDlgItem(h,1),W-S(20)-S(110)-S(10)-S(110),H-S(56),S(110),S(36),TRUE);
+      MoveWindow(GetDlgItem(h,2),W-S(20)-S(110),H-S(56),S(110),S(36),TRUE);
+      return 0;
+    }
+    case WM_PAINT:{
+      PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps);
+      RECT cr; GetClientRect(h,&cr);
+      GradientRect(dc,0,0,cr.right,S(56),C_PURPLE,C_PINK,GRADIENT_FILL_RECT_H);
+      SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(255,255,255));
+      HGDIOBJ of=SelectObject(dc,g_fontBig);
+      RECT tr{S(16),S(12),cr.right-S(16),S(48)};
+      DrawTextW(dc,L"VIEW DATA",-1,&tr,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+      SelectObject(dc,of); EndPaint(h,&ps); return 0;
+    }
+    case WM_CTLCOLORSTATIC:{
+      HDC dc=(HDC)w; SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(165,180,252));
+      return (LRESULT)GetStockObject(NULL_BRUSH);
+    }
+    case WM_CTLCOLORLISTBOX:{
+      HDC dc=(HDC)w; SetTextColor(dc,RGB(15,23,42)); SetBkColor(dc,RGB(255,255,255));
+      return (LRESULT)g_brWhite;
+    }
+    case WM_DRAWITEM: PaintBtn((LPDRAWITEMSTRUCT)l,C_BG1,C_BG1); return TRUE;
+    case WM_COMMAND:{
+      if(!d) break;
+      int id=LOWORD(w),code=HIWORD(w);
+      if(id==20&&code==LBN_DBLCLK) id=1;
+      if(id==1){
+        LRESULT s=SendMessageW(d->hList,LB_GETCURSEL,0,0);
+        if(s==LB_ERR){ MessageBoxW(h,L"Please select a date.",L"Daily Cash Entry",MB_ICONINFORMATION); return 0; }
+        d->sel=(int)s; d->ok=true; d->done=true;
+      }
+      if(id==2) d->done=true;
+      return 0;
+    }
+    case WM_CLOSE: if(d) d->done=true; return 0;
+  }
+  return DefWindowProcW(h,m,w,l);
+}
+static bool ShowView(HWND parent,std::wstring& selOut,bool& allOut){
+  auto sessions=GroupSessions();
+  std::sort(sessions.begin(),sessions.end(),[](const std::wstring& a,const std::wstring& b){ return DateKey(a)>DateKey(b); });
+  ViewDlg* d=new ViewDlg{};
+  d->vals.push_back(L"");
+  wchar_t b[128];
+  swprintf(b,128,L"All Dates  (%d entries)",(int)g_entries.size());
+  d->disp.push_back(b);
+  d->initSel=0;
+  for(auto& s:sessions){
+    int cnt=0; for(auto& e:g_entries) if(e.session==s) cnt++;
+    d->vals.push_back(s);
+    swprintf(b,128,L"%s  (%d entries)",s.c_str(),cnt);
+    d->disp.push_back(b);
+    if(!g_viewAll&&s==g_view) d->initSel=(int)d->vals.size()-1;
+  }
+  DWORD style=WS_POPUP|WS_CAPTION|WS_SYSMENU;
+  RECT rc{0,0,S(360),S(470)};
+  AdjustWindowRect(&rc,style,FALSE);
+  int w=rc.right-rc.left,h=rc.bottom-rc.top;
+  RECT pr; GetWindowRect(parent,&pr);
+  int x=pr.left+((pr.right-pr.left)-w)/2,y=pr.top+((pr.bottom-pr.top)-h)/2;
+  EnableWindow(parent,FALSE);
+  HWND dlg=CreateWindowExW(WS_EX_DLGMODALFRAME,L"DCEViewDlg",L"View Data",style,x,y,w,h,parent,nullptr,g_hInst,d);
+  ShowWindow(dlg,SW_SHOW); UpdateWindow(dlg); SetFocus(d->hList);
+  MSG msg;
+  while(!d->done){
+    INT_PTR r=GetMessageW(&msg,nullptr,0,0);
+    if(r<=0){ if(r==0) PostQuitMessage((int)msg.wParam); break; }
+    if(!IsDialogMessageW(dlg,&msg)){ TranslateMessage(&msg); DispatchMessageW(&msg); }
+  }
+  DestroyWindow(dlg);
+  EnableWindow(parent,TRUE); SetForegroundWindow(parent);
+  bool ok=d->ok;
+  if(ok){ if(d->sel==0) allOut=true; else{ allOut=false; selOut=d->vals[d->sel]; } }
+  delete d; return ok;
+}
+
+// ------------------------------ A4 printing --------------------------------
+static BOOL CALLBACK PrintAbort(HDC,int){
+  MSG m;
+  while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){
+    if(m.message==WM_QUIT){ PostQuitMessage(0); return FALSE; }
+    TranslateMessage(&m); DispatchMessageW(&m);
+  }
+  return TRUE;
+}
+static void PrintCurrent(HWND hwnd){
+  if(g_printing) return;
+  auto rows=CurrentRows();
+  if(rows.empty()){ MessageBoxW(hwnd,L"No entries to print for this view.",L"Daily Cash Entry",MB_ICONINFORMATION); return; }
+  Totals t=CalcTotals(rows);
+  PRINTDLGW pd{}; pd.lStructSize=sizeof(pd); pd.hwndOwner=hwnd;
+  pd.Flags=PD_RETURNDC|PD_NOSELECTION|PD_NOPAGENUMS|PD_USEDEVMODECOPIESANDCOLLATE;
+  wchar_t dev[256]; DWORD dsz=256;
+  HANDLE hPr=nullptr;
+  if(GetDefaultPrinterW(dev,&dsz)&&OpenPrinterW(dev,&hPr,nullptr)){
+    LONG need=DocumentPropertiesW(hwnd,hPr,dev,nullptr,nullptr,0);
+    if(need>0){
+      HGLOBAL hDM=GlobalAlloc(GHND,need);
+      if(hDM){
+        DEVMODEW* dm=(DEVMODEW*)GlobalLock(hDM);
+        if(DocumentPropertiesW(hwnd,hPr,dev,dm,dm,DM_OUT_BUFFER)==IDOK){
+          dm->dmFields|=DM_PAPERSIZE|DM_ORIENTATION;
+          dm->dmPaperSize=DMPAPER_A4; dm->dmOrientation=DMORIENT_PORTRAIT;
+          pd.hDevMode=hDM;
+        } else { GlobalFree(hDM); }
+        GlobalUnlock(hDM);
+      }
+    }
+    ClosePrinter(hPr);
+  }
+  if(!PrintDlgW(&pd)){
+    if(pd.hDevMode) GlobalFree(pd.hDevMode);
+    if(pd.hDevNames) GlobalFree(pd.hDevNames);
+    return;
+  }
+  g_printing=true;
+  HDC dc=pd.hDC;
+  SetAbortProc(dc,PrintAbort);
+  DOCINFOW di{}; di.cbSize=sizeof(di); di.lpszDocName=L"Daily Cash Entry";
+  if(StartDocW(dc,&di)>0){
+    int px=GetDeviceCaps(dc,HORZRES),py=GetDeviceCaps(dc,VERTRES);
+    int dpiX=GetDeviceCaps(dc,LOGPIXELSX),dpiY=GetDeviceCaps(dc,LOGPIXELSY);
+    const double base[6]={95,175,110,85,110,115};
+    double scale=std::min(dpiX/96.0,(double)px/710.0);
+    int cw[6],tableW=0;
+    for(int i=0;i<6;i++){ cw[i]=(int)(base[i]*scale); tableW+=cw[i]; }
+    int x0=(px-tableW)/2;
+    int rowH=(int)(26*scale),hdrH=(int)(28*scale),pad=(int)(6*scale);
+    HFONT pf=CreateFontW(-MulDiv(10,dpiY,72),0,0,0,FW_NORMAL,0,0,0,DEFAULT_CHARSET,
+      OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    HFONT pfb=CreateFontW(-MulDiv(10,dpiY,72),0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,
+      OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    HFONT pft=CreateFontW(-MulDiv(16,dpiY,72),0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,
+      OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+    HPEN pen=CreatePen(PS_SOLID,std::max(1,(int)scale),RGB(148,163,184));
+    HBRUSH brHdr=CreateSolidBrush(RGB(49,46,129)),brAlt=CreateSolidBrush(RGB(241,245,249)),
+      brW=CreateSolidBrush(RGB(255,255,255)),brTot=CreateSolidBrush(RGB(254,243,199));
+    HGDIOBJ open_=SelectObject(dc,pen);
+    const wchar_t* hdr[6]={L"DATE",L"NAME",L"AMOUNT",L"EXP",L"SWIPE",L"CASH PAID"};
+    int y=0;
+    auto drawHeader=[&](){
+      int x=x0;
+      SelectObject(dc,brHdr); SelectObject(dc,pfb);
+      SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(255,255,255));
+      for(int i=0;i<6;i++){
+        RECT r{x,y,x+cw[i],y+hdrH};
+        Rectangle(dc,r.left,r.top,r.right+1,r.bottom+1);
+        DrawTextW(dc,hdr[i],-1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        x+=cw[i];
+      }
+      y+=hdrH;
+    };
+    auto newPage=[&](bool first){
+      if(!first) EndPage(dc);
+      StartPage(dc);
+      y=(int)(36*scale);
+      SelectObject(dc,pft); SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(30,27,75));
+      RECT tr{0,y,px,y+(int)(30*scale)};
+      DrawTextW(dc,L"DAILY CASH ENTRY",-1,&tr,DT_CENTER|DT_SINGLELINE);
+      y+=(int)(34*scale);
+      SelectObject(dc,pfb); SetTextColor(dc,RGB(71,85,105));
+      std::wstring sub=L"Date: "+ViewLabel();
+      RECT sr{0,y,px,y+(int)(22*scale)};
+      DrawTextW(dc,sub.c_str(),-1,&sr,DT_CENTER|DT_SINGLELINE);
+      y+=(int)(28*scale);
+      drawHeader();
+    };
+    auto drawRow=[&](const std::wstring cols[6],bool total,int alt,bool negCash){
+      if(y+rowH>py-(int)(30*scale)){ newPage(false); }
+      int x=x0;
+      SelectObject(dc,total?brTot:(alt?brAlt:brW));
+      SelectObject(dc,total?pfb:pf);
+      for(int i=0;i<6;i++){
+        RECT r{x,y,x+cw[i],y+rowH};
+        Rectangle(dc,r.left,r.top,r.right+1,r.bottom+1);
+        COLORREF tc=total?RGB(146,64,14):(i==0?RGB(71,85,105):RGB(15,23,42));
+        if(i==5&&negCash&&!total) tc=RGB(220,38,38);
+        SetTextColor(dc,tc);
+        RECT tr=r;
+        UINT fmt=DT_VCENTER|DT_SINGLELINE;
+        if(i==0) fmt|=DT_CENTER;
+        else if(i==1){ fmt|=DT_LEFT; tr.left+=pad; }
+        else{ fmt|=DT_RIGHT; tr.right-=pad; }
+        DrawTextW(dc,cols[i].c_str(),-1,&tr,fmt);
+        x+=cw[i];
+      }
+      y+=rowH;
+    };
+    newPage(true);
+    int alt=0;
+    for(int idx:rows){
+      auto& e=g_entries[idx];
+      std::wstring cols[6]={e.date,e.name,FmtMoney(e.amount),FmtMoney(e.exp),FmtMoney(e.swipe),FmtMoney(e.cash)};
+      drawRow(cols,false,(alt++%2)==1,e.cash<-0.004);
+    }
+    std::wstring tot[6]={L"",L"TOTAL",FmtMoney(t.a),FmtMoney(t.e),FmtMoney(t.s),FmtMoney(t.c)};
+    drawRow(tot,true,0,false);
+    EndPage(dc); EndDoc(dc);
+    SelectObject(dc,open_);
+    DeleteObject(pf); DeleteObject(pfb); DeleteObject(pft); DeleteObject(pen);
+    DeleteObject(brHdr); DeleteObject(brAlt); DeleteObject(brW); DeleteObject(brTot);
+  }
+  DeleteDC(dc);
+  if(pd.hDevMode) GlobalFree(pd.hDevMode);
+  if(pd.hDevNames) GlobalFree(pd.hDevNames);
+  g_printing=false;
+}
+
+// ------------------------------ main actions -------------------------------
+static void DoAdd(HWND hwnd){
+  g_viewAll=false; g_view=g_today;
+  RefreshList(hwnd);
+  Entry e{};
+  if(ShowEntry(hwnd,L"ADD OPERATOR",g_today,e)){
+    e.session=g_today;
+    int pos=InsertEntry(e);
+    g_dirty=true; SaveXlsx();
+    RefreshList(hwnd); SelectEntryRow(pos);
+  }
+}
+static void DoMore(HWND hwnd){
+  std::wstring ses=g_viewAll?g_today:g_view;
+  Entry e{};
+  if(ShowEntry(hwnd,L"ADD MORE",ses,e)){
+    e.session=ses;
+    int pos=InsertEntry(e);
+    g_viewAll=false; g_view=ses;
+    g_dirty=true; SaveXlsx();
+    RefreshList(hwnd); SelectEntryRow(pos);
+  }
+}
+static void DoView(HWND hwnd){
+  std::wstring sel; bool all=false;
+  if(ShowView(hwnd,sel,all)){
+    g_viewAll=all; if(!all) g_view=sel;
+    RefreshList(hwnd);
+  }
+}
+static void DoDelete(HWND hwnd){
+  int sel=ListView_GetNextItem(g_hList,-1,LVNI_SELECTED);
+  if(sel<0){ MessageBoxW(hwnd,L"Select an entry row to delete.",L"Daily Cash Entry",MB_ICONINFORMATION); return; }
+  if(sel>=(int)g_rowMap.size()||g_rowMap[sel]<0){ MessageBoxW(hwnd,L"The TOTAL row cannot be deleted.",L"Daily Cash Entry",MB_ICONINFORMATION); return; }
+  int idx=g_rowMap[sel];
+  std::wstring q=L"Delete entry \""+g_entries[idx].name+L"\" ("+g_entries[idx].date+L") ?";
+  if(MessageBoxW(hwnd,q.c_str(),L"Daily Cash Entry",MB_YESNO|MB_ICONQUESTION)!=IDYES) return;
+  g_entries.erase(g_entries.begin()+idx);
+  g_dirty=true; SaveXlsx(); RefreshList(hwnd);
+}
+static void DoExcel(HWND hwnd){
+  if(GetFileAttributesW(g_filePath.c_str())==INVALID_FILE_ATTRIBUTES) SaveXlsx();
+  HINSTANCE r=ShellExecuteW(hwnd,L"open",g_filePath.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
+  if((INT_PTR)r<=32){
+    std::wstring m=L"Could not open Excel automatically.\nYour file is saved at:\n"+g_filePath;
+    MessageBoxW(hwnd,m.c_str(),L"Daily Cash Entry",MB_ICONINFORMATION);
+  }
+}
+
+// ------------------------------ main window --------------------------------
+static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
+  switch(m){
+    case WM_CREATE:{
+      g_btn[BTN_ADD]=MakeBtn(h,L"+ ADD OPERATOR",101,C_GREEN);
+      g_btn[BTN_MORE]=MakeBtn(h,L"+ ADD MORE",102,C_BLUE);
+      g_btn[BTN_VIEW]=MakeBtn(h,L"VIEW DATA",103,C_PURPLE);
+      g_btn[BTN_PRINT]=MakeBtn(h,L"PRINT A4",104,C_AMBER);
+      g_btn[BTN_DEL]=MakeBtn(h,L"DELETE",105,C_RED);
+      g_btn[BTN_XLS]=MakeBtn(h,L"OPEN EXCEL",106,C_TEAL);
+      ShowWindow(g_btn[BTN_MORE],SW_HIDE);
+      g_hList=CreateWindowExW(0,WC_LISTVIEWW,L"",WS_CHILD|WS_VISIBLE|WS_TABSTOP|
+        LVS_REPORT|LVS_SINGLESEL|LVS_SHOWSELALWAYS|LVS_NOSORTHEADER,
+        0,0,10,10,h,(HMENU)200,g_hInst,nullptr);
+      ListView_SetExtendedListViewStyle(g_hList,LVS_EX_FULLROWSELECT|LVS_EX_GRIDLINES|LVS_EX_DOUBLEBUFFER);
+      SendMessageW(g_hList,WM_SETFONT,(WPARAM)g_font,TRUE);
+      const wchar_t* cols[6]={L"DATE",L"NAME",L"AMOUNT",L"EXP",L"SWIPE / QR",L"CASH PAID"};
+      for(int i=0;i<6;i++){
+        LVCOLUMNW c{}; c.mask=LVCF_TEXT|LVCF_WIDTH|LVCF_FMT;
+        c.fmt=(i>=2)?LVCFMT_RIGHT:LVCFMT_LEFT;
+        c.cx=S(100); c.pszText=(LPWSTR)cols[i];
+        ListView_InsertColumn(g_hList,i,&c);
+      }
+      RefreshList(h); Layout(h);
+      SetTimer(h,1,15000,nullptr);
+      return 0;
+    }
+    case WM_SIZE: Layout(h); return 0;
+    case WM_GETMINMAXINFO:{
+      MINMAXINFO* mm=(MINMAXINFO*)l;
+      mm->ptMinTrackSize.x=S(900); mm->ptMinTrackSize.y=S(620);
+      return 0;
+    }
+    case WM_ERASEBKGND:{
+      HDC dc=(HDC)w; RECT cr; GetClientRect(h,&cr);
+      GradientRect(dc,0,0,cr.right,cr.bottom,C_BG1,C_BG2,GRADIENT_FILL_RECT_V);
+      return 1;
+    }
+    case WM_PAINT:{
+      PAINTSTRUCT ps; HDC dc=BeginPaint(h,&ps);
+      RECT cr; GetClientRect(h,&cr); int W=cr.right,H=cr.bottom;
+      SetBkMode(dc,TRANSPARENT);
+      GradientRect(dc,0,0,W,S(84),C_INDIGO,C_PINK,GRADIENT_FILL_RECT_H);
+      if(g_hIcon) DrawIconEx(dc,S(18),S(22),g_hIcon,S(40),S(40),0,nullptr,DI_NORMAL);
+      HGDIOBJ of=SelectObject(dc,g_fontTitle);
+      SetTextColor(dc,RGB(255,255,255));
+      RECT tr{S(70),S(12),W-S(220),S(46)};
+      DrawTextW(dc,L"DAILY CASH ENTRY",-1,&tr,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+      SelectObject(dc,g_fontSmall);
+      SetTextColor(dc,RGB(224,231,255));
+      RECT sr{S(70),S(48),W-S(220),S(70)};
+      DrawTextW(dc,L"Operator cash register - auto-saved to Excel",-1,&sr,DT_LEFT|DT_SINGLELINE);
+      SelectObject(dc,g_fontB);
+      SetTextColor(dc,RGB(255,255,255));
+      std::wstring td=L"Today: "+g_today;
+      RECT dr{W-S(230),S(28),W-S(20),S(56)};
+      DrawTextW(dc,td.c_str(),-1,&dr,DT_RIGHT|DT_SINGLELINE|DT_VCENTER);
+      auto rows=CurrentRows(); Totals t=CalcTotals(rows);
+      const COLORREF cc[4]={C_BLUE,C_RED,C_PURPLE,C_GREEN};
+      const wchar_t* cl[4]={L"TOTAL AMOUNT",L"TOTAL EXPENSE",L"SWIPE / QR",L"CASH PAID"};
+      double cv[4]={t.a,t.e,t.s,t.c};
+      for(int i=0;i<4;i++){
+        RECT r=g_cardRects[i];
+        HBRUSH b=CreateSolidBrush(cc[i]); HPEN p=CreatePen(PS_SOLID,1,cc[i]);
+        HGDIOBJ ob=SelectObject(dc,b),op=SelectObject(dc,p);
+        RoundRect(dc,r.left,r.top,r.right,r.bottom,S(14),S(14));
+        SelectObject(dc,ob); SelectObject(dc,op); DeleteObject(b); DeleteObject(p);
+        SelectObject(dc,g_fontSmall); SetTextColor(dc,RGB(235,240,255));
+        RECT lr{r.left+S(14),r.top+S(10),r.right-S(10),r.top+S(28)};
+        DrawTextW(dc,cl[i],-1,&lr,DT_LEFT|DT_SINGLELINE);
+        SelectObject(dc,g_fontBig); SetTextColor(dc,RGB(255,255,255));
+        std::wstring v=FmtMoney(cv[i]);
+        RECT vr{r.left+S(14),r.top+S(30),r.right-S(10),r.bottom-S(8)};
+        DrawTextW(dc,v.c_str(),-1,&vr,DT_LEFT|DT_SINGLELINE|DT_END_ELLIPSIS);
+      }
+      SelectObject(dc,g_fontB); SetTextColor(dc,RGB(224,231,255));
+      std::wstring el=L"ENTRIES - "+ViewLabel();
+      RECT er{S(16),g_listTop-S(26),W-S(16),g_listTop-S(6)};
+      DrawTextW(dc,el.c_str(),-1,&er,DT_LEFT|DT_SINGLELINE);
+      RECT sbar{0,H-S(28),W,H};
+      HBRUSH sb=CreateSolidBrush(RGB(15,23,42)); FillRect(dc,&sbar,sb); DeleteObject(sb);
+      SelectObject(dc,g_fontSmall); SetTextColor(dc,RGB(148,163,184));
+      std::wstring fp=L"File: "+g_filePath;
+      RECT fr{S(12),H-S(24),W/2,H-S(6)};
+      DrawTextW(dc,fp.c_str(),-1,&fr,DT_LEFT|DT_SINGLELINE|DT_PATH_ELLIPSIS);
+      std::wstring state=g_saveFailed?L"NOT SAVED - close the Excel file!":(g_lastSave.empty()?L"Ready":L"Saved "+g_lastSave);
+      wchar_t rb[256];
+      swprintf(rb,256,L"%d entries | View: %s | %s",(int)g_entries.size(),ViewLabel().c_str(),state.c_str());
+      if(g_saveFailed) SetTextColor(dc,RGB(248,113,113));
+      RECT rr{W/2,H-S(24),W-S(12),H-S(6)};
+      DrawTextW(dc,rb,-1,&rr,DT_RIGHT|DT_SINGLELINE|DT_END_ELLIPSIS);
+      SelectObject(dc,of);
+      EndPaint(h,&ps); return 0;
+    }
+    case WM_DRAWITEM:{
+      LPDRAWITEMSTRUCT dis=(LPDRAWITEMSTRUCT)l;
+      RECT br; GetWindowRect(dis->hwndItem,&br);
+      MapWindowPoints(nullptr,h,(POINT*)&br,2);
+      RECT cr; GetClientRect(h,&cr);
+      PaintBtn(dis,BgAt(br.top,cr.bottom),BgAt(br.bottom,cr.bottom));
+      return TRUE;
+    }
+    case WM_NOTIFY:{
+      NMHDR* nh=(NMHDR*)l;
+      if(nh->hwndFrom==g_hList&&nh->code==NM_CUSTOMDRAW){
+        NMLVCUSTOMDRAW* n=(NMLVCUSTOMDRAW*)l; LRESULT ret=CDRF_DODEFAULT;
+        if(n->nmcd.dwDrawStage==CDDS_PREPAINT) ret=CDRF_NOTIFYITEMDRAW;
+        else if(n->nmcd.dwDrawStage==CDDS_ITEMPREPAINT){
+          int i=(int)n->nmcd.dwItemSpec;
+          bool total=(i<(int)g_rowMap.size()&&g_rowMap[i]<0);
+          if(total){
+            n->clrText=RGB(146,64,14); n->clrTextBk=RGB(254,243,199);
+            SelectObject(n->nmcd.hdc,g_fontB); ret=CDRF_NEWFONT;
+          } else if(n->nmcd.uItemState&CDIS_SELECTED){
+            n->clrText=RGB(255,255,255); n->clrTextBk=C_INDIGO;
+          } else {
+            n->clrText=RGB(15,23,42);
+            n->clrTextBk=(i%2)?RGB(238,242,255):RGB(255,255,255);
+          }
+        }
+        SetWindowLongPtrW(h,DWLP_MSGRESULT,ret); return TRUE;
+      }
+      HWND hdr=ListView_GetHeader(g_hList);
+      if(nh->hwndFrom==hdr&&nh->code==NM_CUSTOMDRAW){
+        NMCUSTOMDRAW* n=(NMCUSTOMDRAW*)l; LRESULT ret=CDRF_DODEFAULT;
+        if(n->dwDrawStage==CDDS_PREPAINT) ret=CDRF_NOTIFYITEMDRAW;
+        else if(n->dwDrawStage==CDDS_ITEMPREPAINT){
+          HBRUSH b=CreateSolidBrush(RGB(49,46,129));
+          FillRect(n->hdc,&n->rc,b); DeleteObject(b);
+          HDITEMW hi{}; hi.mask=HDI_TEXT; wchar_t buf[128];
+          hi.pszText=buf; hi.cchTextMax=128;
+          Header_GetItem(hdr,(int)n->dwItemSpec,&hi);
+          SetBkMode(n->hdc,TRANSPARENT); SetTextColor(n->hdc,RGB(255,255,255));
+          HGDIOBJ of=SelectObject(n->hdc,g_fontB);
+          RECT tr=n->rc; tr.left+=S(6); tr.right-=S(6);
+          DrawTextW(n->hdc,buf,-1,&tr,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+          SelectObject(n->hdc,of);
+          ret=CDRF_SKIPDEFAULT;
+        }
+        SetWindowLongPtrW(h,DWLP_MSGRESULT,ret); return TRUE;
+      }
+      break;
+    }
+    case WM_COMMAND:{
+      switch(LOWORD(w)){
+        case 101: DoAdd(h); return 0;
+        case 102: DoMore(h); return 0;
+        case 103: DoView(h); return 0;
+        case 104: PrintCurrent(h); return 0;
+        case 105: DoDelete(h); return 0;
+        case 106: DoExcel(h); return 0;
+      }
+      break;
+    }
+    case WM_TIMER:{
+      g_today=TodayStr();
+      if(g_dirty) SaveXlsx();
+      InvalidateRect(h,nullptr,FALSE);
+      return 0;
+    }
+    case WM_CLOSE:{
+      if(g_dirty) SaveXlsx();
+      if(g_saveFailed){
+        if(MessageBoxW(h,L"Data could not be saved to DailyCashEntry.xlsx (is it open in Excel?).\n"
+          L"A backup was written to DailyCashEntry_recovery.xlsx.\n\nExit anyway?",
+          L"Daily Cash Entry",MB_YESNO|MB_ICONWARNING)!=IDYES) return 0;
+      }
+      DestroyWindow(h); return 0;
+    }
+    case WM_DESTROY:
+      KillTimer(h,1); g_hMain=nullptr; PostQuitMessage(0); return 0;
+  }
+  return DefWindowProcW(h,m,w,l);
+}
+
+// ------------------------------ entry point --------------------------------
+int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR,int nShow){
+  g_hInst=hInst;
+  HANDLE mtx=CreateMutexW(nullptr,TRUE,L"Local\\DailyCashEntrySingleInstance");
+  if(mtx&&GetLastError()==ERROR_ALREADY_EXISTS){
+    HWND prev=FindWindowW(L"DCEMainWnd",nullptr);
+    if(prev){ ShowWindow(prev,SW_RESTORE); SetForegroundWindow(prev); }
+    return 0;
+  }
+  INITCOMMONCONTROLSEX icc{sizeof(icc),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};
+  InitCommonControlsEx(&icc);
+  HDC scr=GetDC(nullptr); g_dpi=GetDeviceCaps(scr,LOGPIXELSX); ReleaseDC(nullptr,scr);
+  g_font=MakeFont(10,false); g_fontB=MakeFont(10,true); g_fontBig=MakeFont(17,true);
+  g_fontTitle=MakeFont(20,true); g_fontSmall=MakeFont(9,false);
+  g_brWhite=CreateSolidBrush(RGB(255,255,255));
+  g_brCash=CreateSolidBrush(RGB(236,253,245));
+  g_brDlg=CreateSolidBrush(C_BG1);
+  g_hIcon=LoadIconW(hInst,MAKEINTRESOURCEW(1));
+  g_today=TodayStr(); g_view=g_today;
+  wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr,exe,MAX_PATH);
+  std::wstring dir=exe; dir.resize(dir.find_last_of(L'\\'));
+  std::wstring test=dir+L"\\.dcetest";
+  HANDLE ht=CreateFileW(test.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,
+    FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
+  if(ht==INVALID_HANDLE_VALUE){
+    wchar_t ad[MAX_PATH];
+    if(SHGetFolderPathW(nullptr,CSIDL_APPDATA,nullptr,0,ad)==S_OK){
+      std::wstring d2=std::wstring(ad)+L"\\DailyCashEntry";
+      CreateDirectoryW(d2.c_str(),nullptr);
+      dir=d2;
+    }
+  } else CloseHandle(ht);
+  g_filePath=dir+L"\\DailyCashEntry.xlsx";
+  bool existed=GetFileAttributesW(g_filePath.c_str())!=INVALID_FILE_ATTRIBUTES;
+  if(existed){
+    try{ LoadXlsx(); }
+    catch(...){
+      MoveFileExW(g_filePath.c_str(),(g_filePath+L".corrupt.bak").c_str(),MOVEFILE_REPLACE_EXISTING);
+      g_entries.clear();
+      MessageBoxW(nullptr,L"The Excel file could not be read and was backed up as .corrupt.bak.\nStarting with a fresh file.",
+        L"Daily Cash Entry",MB_ICONWARNING);
+    }
+  }
+  if(!existed) SaveXlsx();
+  WNDCLASSW wc{};
+  wc.lpfnWndProc=MainProc; wc.hInstance=hInst; wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+  wc.hIcon=g_hIcon; wc.lpszClassName=L"DCEMainWnd";
+  RegisterClassW(&wc);
+  WNDCLASSW we{};
+  we.lpfnWndProc=EntryProc; we.hInstance=hInst; we.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+  we.hIcon=g_hIcon; we.hbrBackground=g_brDlg; we.lpszClassName=L"DCEEntryDlg";
+  RegisterClassW(&we);
+  WNDCLASSW wv{};
+  wv.lpfnWndProc=ViewProc; wv.hInstance=hInst; wv.hCursor=LoadCursorW(nullptr,IDC_ARROW);
+  wv.hIcon=g_hIcon; wv.hbrBackground=g_brDlg; wv.lpszClassName=L"DCEViewDlg";
+  RegisterClassW(&wv);
+  RECT wa; SystemParametersInfoW(SPI_GETWORKAREA,0,&wa,0);
+  int W=S(1020),Hh=S(700);
+  int x=wa.left+((wa.right-wa.left)-W)/2,y=wa.top+((wa.bottom-wa.top)-Hh)/2;
+  g_hMain=CreateWindowExW(0,L"DCEMainWnd",L"Daily Cash Entry",
+    WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,x,y,W,Hh,nullptr,nullptr,hInst,nullptr);
+  if(!g_hMain) return 1;
+  ACCEL acc[]={
+    {FCONTROL|FVIRTKEY,'N',101},{FCONTROL|FVIRTKEY,'P',104},
+    {FVIRTKEY,VK_DELETE,105},{FVIRTKEY,VK_F5,103}
+  };
+  g_hAccel=CreateAcceleratorTableW(acc,4);
+  ShowWindow(g_hMain,nShow); UpdateWindow(g_hMain);
+  MSG msg;
+  while(GetMessageW(&msg,nullptr,0,0)>0){
+    if(!TranslateAcceleratorW(g_hMain,g_hAccel,&msg)){
+      TranslateMessage(&msg); DispatchMessageW(&msg);
+    }
+  }
+  if(g_dirty) SaveXlsx();
+  return (int)msg.wParam;
+}
