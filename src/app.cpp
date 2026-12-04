@@ -5,6 +5,8 @@
 // ===========================================================================
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
@@ -45,6 +47,7 @@
 #pragma comment(lib,"uuid.lib")
 #pragma comment(lib,"advapi32.lib")
 #pragma comment(lib,"urlmon.lib")
+#pragma comment(lib,"ws2_32.lib")
 
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
 
@@ -892,6 +895,76 @@ struct AdEvents : IDispatch {
   }
 };
 
+
+// -------------------- embedded loopback ad server (in-app) ------------------
+static HANDLE g_srvThread=nullptr;
+static SOCKET g_srvSock=INVALID_SOCKET;
+static volatile LONG g_srvRun=0;
+static unsigned short g_srvPort=0;
+static std::wstring g_adUrl;
+
+static DWORD WINAPI AdServerThread(LPVOID){
+  while(InterlockedCompareExchange(&g_srvRun,1,1)==1){
+    SOCKET c=accept(g_srvSock,nullptr,nullptr);
+    if(c==INVALID_SOCKET) break;
+    DWORD to=3000;
+    setsockopt(c,SOL_SOCKET,SO_RCVTIMEO,(const char*)&to,sizeof to);
+    setsockopt(c,SOL_SOCKET,SO_SNDTIMEO,(const char*)&to,sizeof to);
+    char req[2048]={0}; int total=0;
+    while(total<(int)sizeof(req)-1){
+      int n=recv(c,req+total,(int)sizeof(req)-1-total,0);
+      if(n<=0) break;
+      total+=n; req[total]=0;
+      if(strstr(req,"\r\n\r\n")) break;
+    }
+    bool isAd=(strncmp(req,"GET / ",6)==0||strncmp(req,"GET /ad.html",12)==0||
+               strncmp(req,"HEAD / ",7)==0||strncmp(req,"HEAD /ad.html",13)==0);
+    bool head=(strncmp(req,"HEAD",4)==0);
+    std::string body=isAd?W2A(AD_HTML):std::string();
+    const char* status=isAd?"200 OK":"404 Not Found";
+    const char* ctype=isAd?"text/html; charset=utf-8":"text/plain; charset=utf-8";
+    char hdr[512];
+    snprintf(hdr,sizeof hdr,
+      "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %u\r\n"
+      "Cache-Control: no-store\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\n\r\n",
+      status,ctype,(unsigned)body.size());
+    auto sendAll=[&](const char* p,int n){ int off=0; while(off<n){ int s=send(c,p+off,n-off,0); if(s<=0) break; off+=s; } };
+    sendAll(hdr,(int)strlen(hdr));
+    if(!head&&!body.empty()) sendAll(body.data(),(int)body.size());
+    shutdown(c,SD_BOTH);
+    closesocket(c);
+  }
+  return 0;
+}
+
+static bool StartAdServer(){
+  if(g_srvThread) return true;
+  WSADATA wd;
+  if(WSAStartup(MAKEWORD(2,2),&wd)!=0) return false;
+  g_srvSock=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+  if(g_srvSock==INVALID_SOCKET){ WSACleanup(); return false; }
+  sockaddr_in sa{}; sa.sin_family=AF_INET; sa.sin_addr.s_addr=htonl(INADDR_LOOPBACK); sa.sin_port=0;
+  if(bind(g_srvSock,(sockaddr*)&sa,sizeof sa)==SOCKET_ERROR){ closesocket(g_srvSock); g_srvSock=INVALID_SOCKET; WSACleanup(); return false; }
+  int slen=sizeof sa;
+  if(getsockname(g_srvSock,(sockaddr*)&sa,&slen)==SOCKET_ERROR){ closesocket(g_srvSock); g_srvSock=INVALID_SOCKET; WSACleanup(); return false; }
+  g_srvPort=ntohs(sa.sin_port);
+  if(listen(g_srvSock,8)==SOCKET_ERROR){ closesocket(g_srvSock); g_srvSock=INVALID_SOCKET; WSACleanup(); return false; }
+  InterlockedExchange(&g_srvRun,1);
+  g_srvThread=CreateThread(nullptr,0,AdServerThread,nullptr,0,nullptr);
+  if(!g_srvThread){ InterlockedExchange(&g_srvRun,0); closesocket(g_srvSock); g_srvSock=INVALID_SOCKET; WSACleanup(); return false; }
+  wchar_t b[64]; swprintf(b,64,L"http://127.0.0.1:%u/ad.html",g_srvPort);
+  g_adUrl=b;
+  return true;
+}
+
+static void StopAdServer(){
+  if(InterlockedExchange(&g_srvRun,0)==1){
+    if(g_srvSock!=INVALID_SOCKET){ closesocket(g_srvSock); g_srvSock=INVALID_SOCKET; }
+    if(g_srvThread){ WaitForSingleObject(g_srvThread,2000); CloseHandle(g_srvThread); g_srvThread=nullptr; }
+    WSACleanup();
+  }
+}
+
 static LRESULT CALLBACK AdHostProc(HWND h,UINT m,WPARAM w,LPARAM l){
   switch(m){
     case WM_SIZE:
@@ -904,7 +977,7 @@ static LRESULT CALLBACK AdHostProc(HWND h,UINT m,WPARAM w,LPARAM l){
       if(!g_adLoaded){
         SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(148,163,184));
         HGDIOBJ of=SelectObject(dc,g_fontSmall);
-        DrawTextW(dc,L"Loading advertisement...",-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        DrawTextW(dc,(g_srvRun?L"Loading advertisement...":L"Advertisement server unavailable"),-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
         SelectObject(dc,of);
       }
       return 1;
@@ -994,7 +1067,7 @@ static bool TryInitWebView2(HWND host){
                 if(uri){ ShellExecuteW(nullptr,L"open",uri,nullptr,nullptr,SW_SHOWNORMAL); CoTaskMemFree(uri); }
                 return S_OK;
               }).Get(),&tok);
-          g_wv2->NavigateToString(AD_HTML);
+          g_wv2->Navigate(g_adUrl.c_str());
           g_adLoaded=true;
           InvalidateRect(host,nullptr,TRUE);
           return S_OK;
@@ -1031,7 +1104,7 @@ static void StartIE(HWND parent){
       cpc->Release();
     }
     VARIANT u,f,t,tn,pn; VariantInit(&u); VariantInit(&f); VariantInit(&t); VariantInit(&tn); VariantInit(&pn);
-    u.vt=VT_BSTR; u.bstrVal=SysAllocString(L"about:blank");
+    u.vt=VT_BSTR; u.bstrVal=SysAllocString(g_adUrl.c_str());
     g_pBrowser->Navigate2(&u,&f,&t,&tn,&pn);
     SysFreeString(u.bstrVal);
     SetTimer(parent,2,600,nullptr);
@@ -1045,6 +1118,7 @@ static void InitAd(HWND parent){
   g_hAdHost=CreateWindowExW(0,L"DCEAdHost",L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN,
     0,0,AD_W,AD_H,parent,(HMENU)(INT_PTR)300,g_hInst,nullptr);
   if(!g_hAdHost) return;
+  if(!StartAdServer()){ InvalidateRect(g_hAdHost,nullptr,TRUE); return; }
   if(!TryInitWebView2(g_hAdHost)) StartIE(parent);
 }
 
@@ -1054,7 +1128,7 @@ static void AdTick(HWND parent){
   READYSTATE rs=READYSTATE_UNINITIALIZED;
   g_pBrowser->get_ReadyState(&rs);
   if(rs!=READYSTATE_COMPLETE) return;
-  if(!g_adInjected){ LoadAdHtml(); return; }
+  // Ad page is served by the embedded loopback server.
   IDispatch* disp=nullptr;
   if(FAILED(g_pBrowser->get_Document(&disp))||!disp) return;
   IHTMLDocument2* doc=nullptr;
@@ -1077,9 +1151,6 @@ static void AdTick(HWND parent){
     g_adLoaded=true;
     KillTimer(parent,2);
     InvalidateRect(g_hAdHost,nullptr,TRUE);
-  } else if(g_adTries==25){
-    g_adInjected=false;
-    LoadAdHtml();
   }
 }
 
@@ -1092,6 +1163,7 @@ static void ShutdownAd(){
   if(g_pBrowser){ g_pBrowser->Release(); g_pBrowser=nullptr; }
   if(g_pInPlace){ g_pInPlace->InPlaceDeactivate(); g_pInPlace->Release(); g_pInPlace=nullptr; }
   if(g_pOle){ g_pOle->SetClientSite(nullptr); g_pOle->Close(OLECLOSE_NOSAVE); g_pOle->Release(); g_pOle=nullptr; }
+  StopAdServer();
   if(g_hAdHost){ DestroyWindow(g_hAdHost); g_hAdHost=nullptr; }
 }
 
