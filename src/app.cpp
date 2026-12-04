@@ -9,6 +9,7 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shlobj.h>
+#include <shellapi.h>
 #include <winspool.h>
 #include <string>
 #include <vector>
@@ -634,6 +635,26 @@ static COLORREF Mix(COLORREF a,COLORREF b,double t){
 static COLORREF BgAt(int y,int H){
   double t=H>0?std::min(1.0,std::max(0.0,(double)y/H)):0; return Mix(C_BG1,C_BG2,t);
 }
+
+// GDI gradient helper (horizontal/vertical). Matches BgAt() interpolation
+// so owner-drawn button corners blend seamlessly into the window gradient.
+static void GradientRect(HDC dc,int l,int t,int r,int b,COLORREF c1,COLORREF c2,ULONG mode){
+  if(r<=l||b<=t) return;
+  if(mode==GRADIENT_FILL_RECT_H){
+    int w=r-l;
+    for(int x=l;x<r;x++){
+      HBRUSH br=CreateSolidBrush(Mix(c1,c2,(double)(x-l)/w));
+      RECT rc={x,t,x+1,b}; FillRect(dc,&rc,br); DeleteObject(br);
+    }
+  } else {
+    int h=b-t;
+    for(int y=t;y<b;y++){
+      HBRUSH br=CreateSolidBrush(Mix(c1,c2,(double)(y-t)/h));
+      RECT rc={l,y,r,y+1}; FillRect(dc,&rc,br); DeleteObject(br);
+    }
+  }
+}
+
 static std::wstring GetText(HWND h){ wchar_t b[512]; GetWindowTextW(h,b,512); return b; }
 
 // --------------------------- colorful buttons ------------------------------
