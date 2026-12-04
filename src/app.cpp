@@ -10,6 +10,12 @@
 #include <commdlg.h>
 #include <shlobj.h>
 #include <shellapi.h>
+#include <ole2.h>
+#include <oleidl.h>
+#include <ocidl.h>
+#include <exdisp.h>
+#include <exdispid.h>
+#include <mshtml.h>
 #include <winspool.h>
 #include <string>
 #include <vector>
@@ -30,6 +36,10 @@
 #pragma comment(lib,"shell32.lib")
 #pragma comment(lib,"msimg32.lib")
 #pragma comment(lib,"winspool.lib")
+#pragma comment(lib,"ole32.lib")
+#pragma comment(lib,"oleaut32.lib")
+#pragma comment(lib,"uuid.lib")
+#pragma comment(lib,"advapi32.lib")
 
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32;
 
@@ -707,6 +717,238 @@ static void PaintBtn(LPDRAWITEMSTRUCT dis,COLORREF bgTop,COLORREF bgBot){
   if(dis->itemState&ODS_FOCUS){ RECT fr=rc; InflateRect(&fr,-S(4),-S(4)); DrawFocusRect(dc,&fr); }
 }
 
+
+// ------------------------------ banner ad 728x90 ----------------------------
+// Hosts the built-in IE/MSHTML WebBrowser control (inbox on Win7->Win11).
+static const int AD_W=728, AD_H=90;
+static HWND g_hAdHost=nullptr;
+static RECT g_adRect={0,0,0,0};
+static IOleObject* g_pOle=nullptr;
+static IWebBrowser2* g_pBrowser=nullptr;
+static IOleInPlaceObject* g_pInPlace=nullptr;
+static IConnectionPoint* g_pCP=nullptr;
+static DWORD g_adCookie=0;
+static int g_adTries=0;
+static bool g_adLoaded=false;
+
+static const wchar_t* AD_HTML =
+  L"<!DOCTYPE html><html><head><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">"
+  L"<style>html,body{margin:0;padding:0;width:728px;height:90px;overflow:hidden;background:#ffffff;}</style>"
+  L"</head><body scroll=\"no\">"
+  L"<script type=\"text/javascript\">atOptions={'key':'a1c60c0f0471597ad303149e139ba855','format':'iframe','height':90,'width':728,'params':{}};</script>"
+  L"<script type=\"text/javascript\" src=\"https://bauval.org/22/a1c60c0f0471597ad303149e139ba855\"></script>"
+  L"</body></html>";
+
+static void SetBrowserFeatures(){
+  HKEY k;
+  if(RegCreateKeyExW(HKEY_CURRENT_USER,
+    L"Software\\Microsoft\\Internet Explorer\\Main\\FeatureControl\\FEATURE_BROWSER_EMULATION",
+    0,nullptr,0,KEY_SET_VALUE,nullptr,&k,nullptr)==ERROR_SUCCESS){
+    DWORD v=11001; RegSetValueExW(k,L"DailyCashEntry.exe",0,REG_DWORD,(const BYTE*)&v,sizeof v);
+    RegCloseKey(k);
+  }
+  if(RegCreateKeyExW(HKEY_CURRENT_USER,
+    L"Software\\Microsoft\\Internet Explorer\\Main\\FeatureControl\\FEATURE_DISABLE_NAVIGATION_SOUNDS",
+    0,nullptr,0,KEY_SET_VALUE,nullptr,&k,nullptr)==ERROR_SUCCESS){
+    DWORD v=1; RegSetValueExW(k,L"DailyCashEntry.exe",0,REG_DWORD,(const BYTE*)&v,sizeof v);
+    RegCloseKey(k);
+  }
+}
+
+// Minimal in-place activation site (IOleClientSite/InPlaceSite/Frame/Container/IDispatch)
+struct AdSite : IOleClientSite, IOleInPlaceSite, IOleInPlaceFrame, IOleContainer, IDispatch {
+  LONG refs; HWND host;
+  AdSite(HWND h):refs(1),host(h){}
+  STDMETHODIMP QueryInterface(REFIID riid,void** pp){
+    if(!pp) return E_POINTER;
+    if(riid==IID_IUnknown)            *pp=(IOleClientSite*)this;
+    else if(riid==IID_IOleClientSite) *pp=(IOleClientSite*)this;
+    else if(riid==IID_IOleInPlaceSite)*pp=(IOleInPlaceSite*)this;
+    else if(riid==IID_IOleWindow)     *pp=(IOleInPlaceSite*)this;
+    else if(riid==IID_IOleInPlaceFrame)   *pp=(IOleInPlaceFrame*)this;
+    else if(riid==IID_IOleInPlaceUIWindow)*pp=(IOleInPlaceFrame*)this;
+    else if(riid==IID_IOleContainer)  *pp=(IOleContainer*)this;
+    else if(riid==IID_IDispatch)      *pp=(IDispatch*)this;
+    else { *pp=nullptr; return E_NOINTERFACE; }
+    InterlockedIncrement(&refs); return S_OK;
+  }
+  STDMETHODIMP_(ULONG) AddRef(){ return InterlockedIncrement(&refs); }
+  STDMETHODIMP_(ULONG) Release(){ LONG r=InterlockedDecrement(&refs); if(!r) delete this; return r; }
+  // IOleClientSite
+  STDMETHODIMP SaveObject(){ return E_NOTIMPL; }
+  STDMETHODIMP GetMoniker(DWORD,DWORD,IMoniker** ppmk){ if(ppmk)*ppmk=nullptr; return E_NOTIMPL; }
+  STDMETHODIMP GetContainer(IOleContainer** pp){ return QueryInterface(IID_IOleContainer,(void**)pp); }
+  STDMETHODIMP ShowObject(){ return S_OK; }
+  STDMETHODIMP OnShowWindow(BOOL){ return S_OK; }
+  STDMETHODIMP RequestNewObjectLayout(){ return E_NOTIMPL; }
+  // IOleWindow
+  STDMETHODIMP GetWindow(HWND* ph){ if(!ph) return E_POINTER; *ph=host; return S_OK; }
+  STDMETHODIMP ContextSensitiveHelp(BOOL){ return E_NOTIMPL; }
+  // IOleInPlaceSite
+  STDMETHODIMP CanInPlaceActivate(){ return S_OK; }
+  STDMETHODIMP OnInPlaceActivate(){ return S_OK; }
+  STDMETHODIMP OnUIActivate(){ return S_OK; }
+  STDMETHODIMP GetWindowContext(IOleInPlaceFrame** ppF,IOleInPlaceUIWindow** ppD,
+      LPRECT prPos,LPRECT prClip,LPOLEINPLACEFRAMEINFO fi){
+    if(!ppF||!ppD) return E_POINTER;
+    *ppD=nullptr;
+    QueryInterface(IID_IOleInPlaceFrame,(void**)ppF);
+    RECT rc; GetClientRect(host,&rc);
+    if(prPos)*prPos=rc; if(prClip)*prClip=rc;
+    if(fi){ fi->fMDIApp=FALSE; fi->hwndFrame=host; fi->haccel=nullptr; fi->cAccelEntries=0; }
+    return S_OK;
+  }
+  STDMETHODIMP Scroll(SIZE){ return E_NOTIMPL; }
+  STDMETHODIMP OnUIDeactivate(BOOL){ return S_OK; }
+  STDMETHODIMP OnInPlaceDeactivate(){ return S_OK; }
+  STDMETHODIMP DiscardUndoState(){ return E_NOTIMPL; }
+  STDMETHODIMP DeactivateAndUndo(){ return E_NOTIMPL; }
+  STDMETHODIMP OnPosRectChange(LPCRECT){ return S_OK; }
+  // IOleInPlaceUIWindow
+  STDMETHODIMP GetBorder(LPRECT){ return E_NOTIMPL; }
+  STDMETHODIMP RequestBorderSpace(LPCBORDERWIDTHS){ return S_OK; }
+  STDMETHODIMP SetBorderSpace(LPCBORDERWIDTHS){ return S_OK; }
+  // IOleInPlaceFrame
+  STDMETHODIMP SetActiveObject(IOleInPlaceActiveObject*,LPCOLESTR){ return S_OK; }
+  STDMETHODIMP InsertMenus(HMENU,LPOLEMENUGROUPWIDTHS){ return E_NOTIMPL; }
+  STDMETHODIMP SetMenu(HMENU,HOLEMENU,HWND){ return E_NOTIMPL; }
+  STDMETHODIMP RemoveMenus(HMENU){ return E_NOTIMPL; }
+  STDMETHODIMP SetStatusText(LPCOLESTR){ return S_OK; }
+  STDMETHODIMP EnableModeless(BOOL){ return S_OK; }
+  STDMETHODIMP TranslateAccelerator(LPMSG,WORD){ return S_FALSE; }
+  // IOleContainer / IParseDisplayName
+  STDMETHODIMP ParseDisplayName(IBindCtx*,LPOLESTR,ULONG*,IMoniker**){ return E_NOTIMPL; }
+  STDMETHODIMP EnumObjects(DWORD,IEnumUnknown**){ return E_NOTIMPL; }
+  STDMETHODIMP LockContainer(BOOL){ return S_OK; }
+  // IDispatch (ambient properties: none)
+  STDMETHODIMP GetTypeInfoCount(UINT* p){ if(p)*p=0; return S_OK; }
+  STDMETHODIMP GetTypeInfo(UINT,LCID,ITypeInfo**){ return E_NOTIMPL; }
+  STDMETHODIMP GetIDsOfNames(REFIID,LPOLESTR*,UINT,LCID,DISPID*){ return DISP_E_UNKNOWNNAME; }
+  STDMETHODIMP Invoke(DISPID,REFIID,LCID,WORD,DISPPARAMS*,VARIANT*,EXCEPINFO*,UINT*){ return DISP_E_MEMBERNOTFOUND; }
+};
+
+// Event sink: cancel popups from the ad, open clicked URLs in default browser.
+struct AdEvents : IDispatch {
+  LONG refs;
+  AdEvents():refs(1){}
+  STDMETHODIMP QueryInterface(REFIID riid,void** pp){
+    if(!pp) return E_POINTER;
+    if(riid==IID_IUnknown||riid==IID_IDispatch){ *pp=(IDispatch*)this; InterlockedIncrement(&refs); return S_OK; }
+    *pp=nullptr; return E_NOINTERFACE;
+  }
+  STDMETHODIMP_(ULONG) AddRef(){ return InterlockedIncrement(&refs); }
+  STDMETHODIMP_(ULONG) Release(){ LONG r=InterlockedDecrement(&refs); if(!r) delete this; return r; }
+  STDMETHODIMP GetTypeInfoCount(UINT* p){ if(p)*p=0; return S_OK; }
+  STDMETHODIMP GetTypeInfo(UINT,LCID,ITypeInfo**){ return E_NOTIMPL; }
+  STDMETHODIMP GetIDsOfNames(REFIID,LPOLESTR*,UINT,LCID,DISPID*){ return DISP_E_UNKNOWNNAME; }
+  STDMETHODIMP Invoke(DISPID id,REFIID,LCID,WORD,DISPPARAMS* p,VARIANT*,EXCEPINFO*,UINT*){
+    if(id==DISPID_NEWWINDOW3&&p&&p->cArgs>=5){
+      VARIANT* c=&p->rgvarg[3];
+      if(c->vt==(VT_BYREF|VT_BOOL)) *c->pboolVal=VARIANT_TRUE;
+      BSTR url=p->rgvarg[0].bstrVal;
+      if(url&&*url) ShellExecuteW(nullptr,L"open",url,nullptr,nullptr,SW_SHOWNORMAL);
+    } else if(id==DISPID_NEWWINDOW2&&p&&p->cArgs>=2){
+      VARIANT* c=&p->rgvarg[0];
+      if(c->vt==(VT_BYREF|VT_BOOL)) *c->pboolVal=VARIANT_TRUE;
+    }
+    return S_OK;
+  }
+};
+
+static LRESULT CALLBACK AdHostProc(HWND h,UINT m,WPARAM w,LPARAM l){
+  switch(m){
+    case WM_SIZE:
+      if(g_pInPlace){ RECT rc; GetClientRect(h,&rc); g_pInPlace->SetObjectRects(&rc,&rc); }
+      return 0;
+    case WM_ERASEBKGND:{
+      HDC dc=(HDC)w; RECT rc; GetClientRect(h,&rc);
+      HBRUSH b=CreateSolidBrush(RGB(255,255,255)); FillRect(dc,&rc,b); DeleteObject(b);
+      if(!g_adLoaded){
+        SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(148,163,184));
+        HGDIOBJ of=SelectObject(dc,g_fontSmall);
+        DrawTextW(dc,L"Loading advertisement...",-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        SelectObject(dc,of);
+      }
+      return 1;
+    }
+  }
+  return DefWindowProcW(h,m,w,l);
+}
+
+static void InitAd(HWND parent){
+  WNDCLASSW wc{}; wc.lpfnWndProc=AdHostProc; wc.hInstance=g_hInst;
+  wc.hCursor=LoadCursorW(nullptr,IDC_ARROW); wc.lpszClassName=L"DCEAdHost";
+  RegisterClassW(&wc);
+  g_hAdHost=CreateWindowExW(0,L"DCEAdHost",L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN,
+    0,0,AD_W,AD_H,parent,(HMENU)(INT_PTR)300,g_hInst,nullptr);
+  if(!g_hAdHost) return;
+  if(FAILED(CoCreateInstance(CLSID_WebBrowser,nullptr,CLSCTX_INPROC_SERVER,
+      IID_IOleObject,(void**)&g_pOle))||!g_pOle) return;
+  AdSite* site=new AdSite(g_hAdHost);
+  g_pOle->SetClientSite(site);
+  OleSetContainedObject(g_pOle,TRUE);
+  RECT rc; GetClientRect(g_hAdHost,&rc);
+  g_pOle->DoVerb(OLEIVERB_INPLACEACTIVATE,nullptr,site,0,g_hAdHost,&rc);
+  g_pOle->DoVerb(OLEIVERB_SHOW,nullptr,site,0,g_hAdHost,&rc);
+  site->Release();
+  g_pOle->QueryInterface(IID_IOleInPlaceObject,(void**)&g_pInPlace);
+  if(g_pInPlace) g_pInPlace->SetObjectRects(&rc,&rc);
+  if(SUCCEEDED(g_pOle->QueryInterface(IID_IWebBrowser2,(void**)&g_pBrowser))&&g_pBrowser){
+    g_pBrowser->put_Silent(VARIANT_TRUE);
+    IConnectionPointContainer* cpc=nullptr;
+    if(SUCCEEDED(g_pBrowser->QueryInterface(IID_IConnectionPointContainer,(void**)&cpc))&&cpc){
+      if(SUCCEEDED(cpc->FindConnectionPoint(DIID_DWebBrowserEvents2,&g_pCP))&&g_pCP){
+        AdEvents* ev=new AdEvents();
+        g_pCP->Advise(ev,&g_adCookie);
+        ev->Release();
+      }
+      cpc->Release();
+    }
+    VARIANT u,f,t,tn,pn; VariantInit(&u); VariantInit(&f); VariantInit(&t); VariantInit(&tn); VariantInit(&pn);
+    u.vt=VT_BSTR; u.bstrVal=SysAllocString(L"about:blank");
+    g_pBrowser->Navigate2(&u,&f,&t,&tn,&pn);
+    SysFreeString(u.bstrVal);
+    SetTimer(parent,2,400,nullptr);
+  }
+}
+
+static void AdTick(HWND parent){
+  if(g_adLoaded||!g_pBrowser){ KillTimer(parent,2); return; }
+  if(++g_adTries>25){ KillTimer(parent,2); return; }
+  READYSTATE rs=READYSTATE_UNINITIALIZED;
+  g_pBrowser->get_ReadyState(&rs);
+  if(rs!=READYSTATE_COMPLETE) return;
+  IDispatch* disp=nullptr;
+  if(FAILED(g_pBrowser->get_Document(&disp))||!disp) return;
+  IHTMLDocument2* doc=nullptr;
+  HRESULT hr=disp->QueryInterface(IID_IHTMLDocument2,(void**)&doc);
+  disp->Release();
+  if(FAILED(hr)||!doc) return;
+  SAFEARRAYBOUND sb{1,0};
+  SAFEARRAY* sa=SafeArrayCreate(VT_BSTR,1,&sb);
+  if(sa){
+    BSTR html=SysAllocString(AD_HTML);
+    LONG idx=0; SafeArrayPutElement(sa,&idx,html);
+    doc->write(sa);
+    doc->close();
+    SysFreeString(html);
+    SafeArrayDestroy(sa);
+    g_adLoaded=true;
+    KillTimer(parent,2);
+    InvalidateRect(g_hAdHost,nullptr,TRUE);
+  }
+  doc->Release();
+}
+
+static void ShutdownAd(){
+  if(g_pCP&&g_adCookie){ g_pCP->Unadvise(g_adCookie); g_adCookie=0; }
+  if(g_pCP){ g_pCP->Release(); g_pCP=nullptr; }
+  if(g_pBrowser){ g_pBrowser->Release(); g_pBrowser=nullptr; }
+  if(g_pInPlace){ g_pInPlace->InPlaceDeactivate(); g_pInPlace->Release(); g_pInPlace=nullptr; }
+  if(g_pOle){ g_pOle->SetClientSite(nullptr); g_pOle->Close(OLECLOSE_NOSAVE); g_pOle->Release(); g_pOle=nullptr; }
+  if(g_hAdHost){ DestroyWindow(g_hAdHost); g_hAdHost=nullptr; }
+}
+
 // ------------------------------ main layout --------------------------------
 static void Layout(HWND hwnd){
   if(!g_hList) return;
@@ -725,7 +967,11 @@ static void Layout(HWND hwnd){
     g_cardRects[i]={l,S(150),l+cw,S(150)+S(76)};
   }
   g_listTop=S(262);
-  int lw=W-S(32),lh=H-S(44)-g_listTop;
+  int adY=H-S(28)-S(10)-AD_H;
+  int adX=(W-AD_W)/2; if(adX<S(16)) adX=S(16);
+  g_adRect={adX,adY,adX+AD_W,adY+AD_H};
+  if(g_hAdHost) MoveWindow(g_hAdHost,adX,adY,AD_W,AD_H,TRUE);
+  int lw=W-S(32),lh=(adY-S(22))-g_listTop;
   MoveWindow(g_hList,S(16),g_listTop,lw,lh>0?lh:0,TRUE);
   const int pct[6]={14,26,15,12,15,18};
   for(int i=0;i<6;i++) ListView_SetColumnWidth(g_hList,i,MulDiv(lw,pct[i],100));
@@ -1202,12 +1448,13 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
       }
       RefreshList(h); Layout(h);
       SetTimer(h,1,15000,nullptr);
+      InitAd(h); Layout(h);
       return 0;
     }
     case WM_SIZE: Layout(h); return 0;
     case WM_GETMINMAXINFO:{
       MINMAXINFO* mm=(MINMAXINFO*)l;
-      mm->ptMinTrackSize.x=S(900); mm->ptMinTrackSize.y=S(620);
+      mm->ptMinTrackSize.x=S(900); mm->ptMinTrackSize.y=S(680);
       return 0;
     }
     case WM_ERASEBKGND:{
@@ -1256,6 +1503,9 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
       std::wstring el=L"ENTRIES - "+ViewLabel();
       RECT er{S(16),g_listTop-S(26),W-S(16),g_listTop-S(6)};
       DrawTextW(dc,el.c_str(),-1,&er,DT_LEFT|DT_SINGLELINE);
+      SelectObject(dc,g_fontSmall); SetTextColor(dc,RGB(148,163,184));
+      RECT ar{0,g_adRect.top-S(16),W,g_adRect.top-S(3)};
+      DrawTextW(dc,L"ADVERTISEMENT",-1,&ar,DT_CENTER|DT_SINGLELINE);
       RECT sbar{0,H-S(28),W,H};
       HBRUSH sb=CreateSolidBrush(RGB(15,23,42)); FillRect(dc,&sbar,sb); DeleteObject(sb);
       SelectObject(dc,g_fontSmall); SetTextColor(dc,RGB(148,163,184));
@@ -1332,6 +1582,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
       break;
     }
     case WM_TIMER:{
+      if(w==2){ AdTick(h); return 0; }
       g_today=TodayStr();
       if(g_dirty) SaveXlsx();
       InvalidateRect(h,nullptr,FALSE);
@@ -1347,7 +1598,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
       DestroyWindow(h); return 0;
     }
     case WM_DESTROY:
-      KillTimer(h,1); g_hMain=nullptr; PostQuitMessage(0); return 0;
+      KillTimer(h,1); KillTimer(h,2); ShutdownAd(); g_hMain=nullptr; PostQuitMessage(0); return 0;
   }
   return DefWindowProcW(h,m,w,l);
 }
@@ -1361,6 +1612,8 @@ int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR,int nShow){
     if(prev){ ShowWindow(prev,SW_RESTORE); SetForegroundWindow(prev); }
     return 0;
   }
+  OleInitialize(nullptr);
+  SetBrowserFeatures();
   INITCOMMONCONTROLSEX icc{sizeof(icc),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};
   InitCommonControlsEx(&icc);
   HDC scr=GetDC(nullptr); g_dpi=GetDeviceCaps(scr,LOGPIXELSX); ReleaseDC(nullptr,scr);
@@ -1409,7 +1662,8 @@ int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR,int nShow){
   wv.hIcon=g_hIcon; wv.hbrBackground=g_brDlg; wv.lpszClassName=L"DCEViewDlg";
   RegisterClassW(&wv);
   RECT wa; SystemParametersInfoW(SPI_GETWORKAREA,0,&wa,0);
-  int W=S(1020),Hh=S(700);
+  int W=S(1020),Hh=S(830);
+  int maxH=(wa.bottom-wa.top)-S(30); if(Hh>maxH) Hh=maxH;
   int x=wa.left+((wa.right-wa.left)-W)/2,y=wa.top+((wa.bottom-wa.top)-Hh)/2;
   g_hMain=CreateWindowExW(0,L"DCEMainWnd",L"Daily Cash Entry",
     WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,x,y,W,Hh,nullptr,nullptr,hInst,nullptr);
@@ -1427,5 +1681,6 @@ int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR,int nShow){
     }
   }
   if(g_dirty) SaveXlsx();
+  OleUninitialize();
   return (int)msg.wParam;
 }
