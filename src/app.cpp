@@ -773,17 +773,7 @@ static bool g_adLoaded=false;
 static bool g_adInjected=false;
 
 static const wchar_t* AD_REMOTE_URL = L"";
-static const wchar_t* AD_HTML =
-  L"<!DOCTYPE html>"
-  L"<html><head>"
-  L"<meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">"
-  L"<meta charset=\"utf-8\">"
-  L"<style>html,body{margin:0;padding:0;width:728px;height:90px;overflow:hidden;background:#fff;}</style>"
-  L"</head><body scroll=\"no\">"
-  L"<script async fetchpriority=\"high\" data-cfasync=\"false\" "
-  L"src=\"https://bauval.org/21/cc6110df70757ec65d1fb19c58dea6f7\"></script>"
-  L"<div id=\"container-cc6110df70757ec65d1fb19c58dea6f7\"></div>"
-  L"</body></html>";
+static const wchar_t* AD_HTML = L"<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\"><style>html,body{margin:0;padding:0;width:728px;height:90px;overflow:hidden;background:#fff}#container-cc6110df70757ec65d1fb19c58dea6f7{width:728px;height:90px;position:relative;overflow:hidden}</style></head><body><div id=\"container-cc6110df70757ec65d1fb19c58dea6f7\"></div><script async fetchpriority=\"high\" data-cfasync=\"false\" src=\"https://bauval.org/21/cc6110df70757ec65d1fb19c58dea6f7\"></script></body></html>";
 
 static void SetBrowserFeatures(){
   struct FEAT{ const wchar_t* key; DWORD val; };
@@ -1079,6 +1069,7 @@ static bool TryInitWebView2(HWND host){
                 st->put_IsZoomControlEnabled(FALSE);
                 st->put_AreHostObjectsAllowed(FALSE);
                 st->put_IsWebMessageEnabled(FALSE);
+                st->put_UserAgent(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0");
                 st->Release();
               }
               EventRegistrationToken tok;
@@ -1448,7 +1439,6 @@ static void Layout(HWND hwnd){
   if(W<=0||H<=0) return;
   int M=S(16);
 
-  // toolbar: equal-width buttons, always centered, auto adjusts to width
   HWND tb[6]; int n=0;
   for(int i=0;i<6;i++) if(g_btn[i]&&IsWindowVisible(g_btn[i])) tb[n++]=g_btn[i];
   int gap=S(10), btnH=S(40), btnY=S(98);
@@ -1463,7 +1453,6 @@ static void Layout(HWND hwnd){
     for(int i=0;i<n;i++){ MoveWindow(tb[i],x,btnY,bw,btnH,TRUE); x+=bw+gap; }
   }
 
-  // cards: exact full-width distribution, no rounding gaps
   int cardY=btnY+btnH+S(14);
   int cardH=S(78);
   int cgap=S(12);
@@ -1478,14 +1467,14 @@ static void Layout(HWND hwnd){
     cx+=width+cgap;
   }
 
-  // list + ad + status, anchored top/bottom so resize never overlaps
   g_listTop=cardY+cardH+S(34);
   int statusH=S(28);
-  int adY=H-statusH-S(10)-AD_H;
-  if(adY<S(0)) adY=0;
-  int adX=(W-AD_W)/2; if(adX<M) adX=M;
-  g_adRect={adX,adY,adX+AD_W,adY+AD_H};
-  if(g_hAdHost) MoveWindow(g_hAdHost,adX,adY,AD_W,AD_H,TRUE);
+  int adW=S(AD_W), adH=S(AD_H);
+  int adY=H-statusH-S(10)-adH;
+  if(adY<0) adY=0;
+  int adX=(W-adW)/2; if(adX<M) adX=M;
+  g_adRect={adX,adY,adX+adW,adY+adH};
+  if(g_hAdHost) MoveWindow(g_hAdHost,adX,adY,adW,adH,TRUE);
   if(g_wv2Controller){ RECT rc; GetClientRect(g_hAdHost,&rc); g_wv2Controller->put_Bounds(rc); }
 
   int lw=W-2*M;
@@ -1494,7 +1483,6 @@ static void Layout(HWND hwnd){
   if(lh<S(60)) lh=S(60);
   MoveWindow(g_hList,M,g_listTop,lw,lh,TRUE);
 
-  // columns always sum exactly to list width
   const int pct[6]={13,27,15,12,15,18};
   int usedX=0;
   for(int i=0;i<6;i++){
@@ -1967,7 +1955,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
     case WM_SIZE: Layout(h); return 0;
     case WM_GETMINMAXINFO:{
       MINMAXINFO* mm=(MINMAXINFO*)l;
-      int minH=S(98)+S(40)+S(14)+S(78)+S(34)+S(80)+S(24)+AD_H+S(10)+S(28);
+      int minH=S(98)+S(40)+S(14)+S(78)+S(34)+S(80)+S(24)+S(AD_H)+S(10)+S(28);
       mm->ptMinTrackSize.x=S(900);
       mm->ptMinTrackSize.y=minH;
       return 0;
