@@ -671,9 +671,9 @@ static HICON g_hIcon=nullptr; static HACCEL g_hAccel=nullptr;
 static int g_dpi=96,g_listTop=0;
 static RECT g_cardRects[4];
 static std::vector<int> g_rowMap;
-static const COLORREF C_BG1=RGB(10,10,10),C_BG2=RGB(38,10,10),C_INDIGO=RGB(185,28,28),
-  C_PINK=RGB(220,38,38),C_GREEN=RGB(220,38,38),C_BLUE=RGB(195,32,32),
-  C_PURPLE=RGB(165,26,26),C_AMBER=RGB(135,22,22),C_RED=RGB(70,12,12),C_TEAL=RGB(105,18,18);
+static const COLORREF C_BG1=RGB(15,23,42),C_BG2=RGB(30,41,59),C_INDIGO=RGB(79,70,229),
+  C_PINK=RGB(236,72,153),C_GREEN=RGB(22,163,74),C_BLUE=RGB(37,99,235),
+  C_PURPLE=RGB(124,58,237),C_AMBER=RGB(234,88,12),C_RED=RGB(220,38,38),C_TEAL=RGB(13,148,136);
 static int S(int x){ return MulDiv(x,g_dpi,96); }
 static HFONT MakeFont(int pt,bool bold){
   return CreateFontW(-MulDiv(pt,g_dpi,72),0,0,0,bold?FW_BOLD:FW_NORMAL,0,0,0,
@@ -772,6 +772,7 @@ static int g_adTries=0;
 static bool g_adLoaded=false;
 static bool g_adInjected=false;
 
+static const wchar_t* AD_REMOTE_URL = L"https://vishala5000.github.io/daily-cash-entry/ad.html";
 static const wchar_t* AD_HTML =
   L"<!DOCTYPE html><html><head><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">"
   L"<style>html,body{margin:0;padding:0;width:728px;height:90px;overflow:hidden;background:#ffffff;}</style>"
@@ -1085,7 +1086,7 @@ static bool TryInitWebView2(HWND host){
                     if(uri){ ShellExecuteW(nullptr,L"open",uri,nullptr,nullptr,SW_SHOWNORMAL); CoTaskMemFree(uri); }
                     return S_OK;
                   }).Get(),&tok);
-              g_wv2->Navigate(g_adUrl.c_str());
+              g_wv2->Navigate((AD_REMOTE_URL&&AD_REMOTE_URL[0])?AD_REMOTE_URL:g_adUrl.c_str());
               g_adLoaded=true;
               InvalidateRect(host,nullptr,TRUE);
               return S_OK;
@@ -1124,7 +1125,7 @@ static void StartIE(HWND parent){
       cpc->Release();
     }
     VARIANT u,f,t,tn,pn; VariantInit(&u); VariantInit(&f); VariantInit(&t); VariantInit(&tn); VariantInit(&pn);
-    u.vt=VT_BSTR; u.bstrVal=SysAllocString(g_adUrl.c_str());
+    u.vt=VT_BSTR; u.bstrVal=SysAllocString((AD_REMOTE_URL&&AD_REMOTE_URL[0])?AD_REMOTE_URL:g_adUrl.c_str());
     g_pBrowser->Navigate2(&u,&f,&t,&tn,&pn);
     SysFreeString(u.bstrVal);
     SetTimer(parent,2,600,nullptr);
@@ -1307,11 +1308,11 @@ static LRESULT CALLBACK ListProc(HWND h,UINT m,WPARAM w,LPARAM l){
       HBITMAP bmp=CreateCompatibleBitmap(dc,cr.right,cr.bottom);
       HGDIOBJ obm=SelectObject(mem,bmp);
       HBRUSH bw=CreateSolidBrush(RGB(255,255,255)); FillRect(mem,&cr,bw); DeleteObject(bw);
-      HPEN pen=CreatePen(PS_SOLID,1,RGB(70,70,70));
+      HPEN pen=CreatePen(PS_SOLID,1,RGB(226,232,240));
       HGDIOBJ open_=SelectObject(mem,pen);
-      HBRUSH brSel=CreateSolidBrush(C_INDIGO), brAlt=CreateSolidBrush(RGB(30,30,30)),
-             brW=CreateSolidBrush(RGB(18,18,18)), brTot=CreateSolidBrush(RGB(90,12,12)),
-             brHdr=CreateSolidBrush(RGB(153,27,27));
+      HBRUSH brSel=CreateSolidBrush(C_INDIGO), brAlt=CreateSolidBrush(RGB(248,250,252)),
+             brW=CreateSolidBrush(RGB(255,255,255)), brTot=CreateSolidBrush(RGB(254,243,199)),
+             brHdr=CreateSolidBrush(RGB(79,70,229));
       SetBkMode(mem,TRANSPARENT);
       const wchar_t* hdr[6]={L"DATE",L"NAME",L"AMOUNT",L"EXP",L"SWIPE / QR",L"CASH PAID"};
       int pad=S(6), vp=S(4);
@@ -1329,7 +1330,7 @@ static LRESULT CALLBACK ListProc(HWND h,UINT m,WPARAM w,LPARAM l){
           for(int c=0;c<6;c++){
             RECT rc{x,y,x+g_colW[c],y+rh};
             Rectangle(mem,rc.left,rc.top,rc.right+1,rc.bottom+1);
-            COLORREF tc=total?RGB(255,255,255):sel?RGB(255,255,255):(c==0?RGB(205,205,205):RGB(255,255,255));
+            COLORREF tc=total?RGB(146,64,14):sel?RGB(255,255,255):(c==0?RGB(71,85,105):RGB(15,23,42));
             SetTextColor(mem,tc);
             RECT tr=rc;
             if(c==1){
@@ -1440,31 +1441,43 @@ static void Layout(HWND hwnd){
   if(!g_hList) return;
   RECT cr; GetClientRect(hwnd,&cr);
   int W=cr.right,H=cr.bottom;
-  int x=S(16);
-  auto place=[&](HWND hh,int wl){
-    if(!hh||!IsWindowVisible(hh)) return;
-    MoveWindow(hh,x,S(98),S(wl),S(38),TRUE); x+=S(wl)+S(10);
-  };
-  place(g_btn[BTN_ADD],150); place(g_btn[BTN_MORE],120); place(g_btn[BTN_VIEW],120);
-  place(g_btn[BTN_PRINT],110); place(g_btn[BTN_DEL],110); place(g_btn[BTN_XLS],140);
-  int gap=S(12),cw=(W-S(32)-3*gap)/4;
-  for(int i=0;i<4;i++){
-    int l=S(16)+i*(cw+gap);
-    g_cardRects[i]={l,S(150),l+cw,S(150)+S(76)};
+  int M=S(16);
+  HWND tb[6]; int n=0;
+  for(int i=0;i<6;i++) if(g_btn[i]&&IsWindowVisible(g_btn[i])) tb[n++]=g_btn[i];
+  int gap=S(10), btnH=S(40), btnY=S(98);
+  if(n>0){
+    int totalGap=(n-1)*gap;
+    int bw=(W-2*M-totalGap)/n;
+    int minW=S(104), maxW=S(230);
+    if(bw<minW) bw=minW;
+    if(bw>maxW) bw=maxW;
+    int rowW=n*bw+totalGap;
+    int x=(rowW<W)?((W-rowW)/2):M;
+    for(int i=0;i<n;i++){ MoveWindow(tb[i],x,btnY,bw,btnH,TRUE); x+=bw+gap; }
   }
-  g_listTop=S(262);
-  int adY=H-S(28)-S(10)-AD_H;
-  int adX=(W-AD_W)/2; if(adX<S(16)) adX=S(16);
+  int cardY=btnY+btnH+S(14);
+  int cardH=S(78);
+  int cgap=S(12);
+  int cw=(W-2*M-3*cgap)/4;
+  for(int i=0;i<4;i++){ int l=M+i*(cw+cgap); g_cardRects[i]={l,cardY,l+cw,cardY+cardH}; }
+  g_listTop=cardY+cardH+S(34);
+  int statusH=S(28);
+  int adY=H-statusH-S(10)-AD_H;
+  int adX=(W-AD_W)/2; if(adX<M) adX=M;
   g_adRect={adX,adY,adX+AD_W,adY+AD_H};
   if(g_hAdHost) MoveWindow(g_hAdHost,adX,adY,AD_W,AD_H,TRUE);
   if(g_wv2Controller){ RECT rc; GetClientRect(g_hAdHost,&rc); g_wv2Controller->put_Bounds(rc); }
-  int lw=W-S(32),lh=(adY-S(22))-g_listTop;
-  MoveWindow(g_hList,S(16),g_listTop,lw,lh>0?lh:0,TRUE);
-  const int pct[6]={14,26,15,12,15,18};
-  for(int i=0;i<6;i++) g_colW[i]=MulDiv(lw,pct[i],100);
+  int lw=W-2*M;
+  int lh=adY-S(24)-g_listTop;
+  if(lh<S(80)) lh=S(80);
+  MoveWindow(g_hList,M,g_listTop,lw,lh,TRUE);
+  const int pct[6]={13,27,15,12,15,18};
+  int used=0;
+  for(int i=0;i<6;i++){ g_colW[i]=MulDiv(lw,pct[i],100); used+=g_colW[i]; }
+  g_colW[1]+=lw-used;
   ListRebuild();
-  InvalidateRect(hwnd,nullptr,FALSE);
 }
+
 static void RefreshList(HWND hwnd){
   auto rows=CurrentRows(); Totals t=CalcTotals(rows);
   g_disp.clear(); g_rowMap.clear();
@@ -1574,9 +1587,9 @@ static LRESULT CALLBACK EntryProc(HWND h,UINT m,WPARAM w,LPARAM l){
       return (LRESULT)GetStockObject(NULL_BRUSH);
     }
     case WM_CTLCOLOREDIT:{
-      HDC dc=(HDC)w; SetTextColor(dc,RGB(255,255,255));
-      if(d&&(HWND)l==d->hCash){ SetBkColor(dc,RGB(45,15,15)); return (LRESULT)g_brCash; }
-      SetBkColor(dc,RGB(25,25,25)); return (LRESULT)g_brWhite;
+      HDC dc=(HDC)w; SetTextColor(dc,RGB(15,23,42));
+      if(d&&(HWND)l==d->hCash){ SetBkColor(dc,RGB(236,253,245)); return (LRESULT)g_brCash; }
+      SetBkColor(dc,RGB(255,255,255)); return (LRESULT)g_brWhite;
     }
     case WM_DRAWITEM:{
       PaintBtn((LPDRAWITEMSTRUCT)l,C_BG1,C_BG1); return TRUE;
@@ -1659,7 +1672,7 @@ static LRESULT CALLBACK ViewProc(HWND h,UINT m,WPARAM w,LPARAM l){
       return (LRESULT)GetStockObject(NULL_BRUSH);
     }
     case WM_CTLCOLORLISTBOX:{
-      HDC dc=(HDC)w; SetTextColor(dc,RGB(255,255,255)); SetBkColor(dc,RGB(25,25,25));
+      HDC dc=(HDC)w; SetTextColor(dc,RGB(15,23,42)); SetBkColor(dc,RGB(255,255,255));
       return (LRESULT)g_brWhite;
     }
     case WM_DRAWITEM: PaintBtn((LPDRAWITEMSTRUCT)l,C_BG1,C_BG1); return TRUE;
@@ -1776,7 +1789,7 @@ static void PrintCurrent(HWND hwnd){
     HFONT pft=CreateFontW(-MulDiv(16,dpiY,72),0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,
       OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     HPEN pen=CreatePen(PS_SOLID,std::max(1,(int)scale),RGB(148,163,184));
-    HBRUSH brHdr=CreateSolidBrush(RGB(153,27,27)),brAlt=CreateSolidBrush(RGB(241,245,249)),
+    HBRUSH brHdr=CreateSolidBrush(RGB(79,70,229)),brAlt=CreateSolidBrush(RGB(241,245,249)),
       brW=CreateSolidBrush(RGB(255,255,255)),brTot=CreateSolidBrush(RGB(254,243,199));
     HGDIOBJ open_=SelectObject(dc,pen);
     const wchar_t* hdr[6]={L"DATE",L"NAME",L"AMOUNT",L"EXP",L"SWIPE",L"CASH PAID"};
@@ -1926,7 +1939,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
     case WM_SIZE: Layout(h); return 0;
     case WM_GETMINMAXINFO:{
       MINMAXINFO* mm=(MINMAXINFO*)l;
-      mm->ptMinTrackSize.x=S(900); mm->ptMinTrackSize.y=S(680);
+      mm->ptMinTrackSize.x=S(900); mm->ptMinTrackSize.y=S(720);
       return 0;
     }
     case WM_ERASEBKGND:{
@@ -1979,7 +1992,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
       RECT ar{0,g_adRect.top-S(16),W,g_adRect.top-S(3)};
       DrawTextW(dc,L"ADVERTISEMENT",-1,&ar,DT_CENTER|DT_SINGLELINE);
       RECT sbar{0,H-S(28),W,H};
-      HBRUSH sb=CreateSolidBrush(RGB(15,5,5)); FillRect(dc,&sbar,sb); DeleteObject(sb);
+      HBRUSH sb=CreateSolidBrush(RGB(15,23,42)); FillRect(dc,&sbar,sb); DeleteObject(sb);
       SelectObject(dc,g_fontSmall); SetTextColor(dc,RGB(148,163,184));
       std::wstring fp=L"File: "+g_filePath;
       RECT fr{S(12),H-S(24),W/2,H-S(6)};
@@ -2140,8 +2153,8 @@ int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR cmd,int nShow){
   HDC scr=GetDC(nullptr); g_dpi=GetDeviceCaps(scr,LOGPIXELSX); ReleaseDC(nullptr,scr);
   g_font=MakeFont(10,false); g_fontB=MakeFont(10,true); g_fontBig=MakeFont(17,true);
   g_fontTitle=MakeFont(20,true); g_fontSmall=MakeFont(9,false);
-  g_brWhite=CreateSolidBrush(RGB(25,25,25));
-  g_brCash=CreateSolidBrush(RGB(45,15,15));
+  g_brWhite=CreateSolidBrush(RGB(255,255,255));
+  g_brCash=CreateSolidBrush(RGB(236,253,245));
   g_brDlg=CreateSolidBrush(C_BG1);
   g_hIcon=LoadIconW(hInst,MAKEINTRESOURCEW(1));
   g_today=TodayStr(); g_view=g_today;
@@ -2187,7 +2200,7 @@ int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR cmd,int nShow){
   wl.lpszClassName=L"DCEList";
   RegisterClassW(&wl);
   RECT wa; SystemParametersInfoW(SPI_GETWORKAREA,0,&wa,0);
-  int W=S(1020),Hh=S(830);
+  int W=S(1150),Hh=S(860);
   int maxH=(wa.bottom-wa.top)-S(30); if(Hh>maxH) Hh=maxH;
   int x=wa.left+((wa.right-wa.left)-W)/2,y=wa.top+((wa.bottom-wa.top)-Hh)/2;
   g_hMain=CreateWindowExW(0,L"DCEMainWnd",L"Daily Cash Entry",
