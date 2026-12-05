@@ -1387,7 +1387,7 @@ static std::wstring ProbeAdNetwork(){
   HINTERNET con=WinHttpConnect(ses,L"bauval.org",443,0);
   if(!con){ WinHttpCloseHandle(ses); return L"network probe: connect failed\n"; }
   HINTERNET req=WinHttpOpenRequest(con,L"GET",L"/22/a1c60c0f0471597ad303149e139ba855",
-    nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT,WINHTTP_FLAG_SECURE);
+    nullptr,WINHTTP_NO_REFERER,nullptr,WINHTTP_FLAG_SECURE);
   if(!req){ WinHttpCloseHandle(con); WinHttpCloseHandle(ses); return L"network probe: request create failed\n"; }
   if(!WinHttpSendRequest(req,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)){
     swprintf(b,256,L"network probe: send failed err=%lu\n",GetLastError());
