@@ -774,8 +774,16 @@ static bool g_adInjected=false;
 
 static const wchar_t* AD_REMOTE_URL = L"";
 static const wchar_t* AD_HTML =
-  L"<!DOCTYPE html><html><head><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">"\n  L"<meta charset=\"utf-8\"><style>html,body{margin:0;padding:0;width:728px;height:90px;overflow:hidden;background:#fff;}</style>"\n  L"</head><body scroll=\"no\">"\n  L"<script async fetchpriority=\"high\" data-cfasync=\"false\" src=\"https://bauval.org/21/cc6110df70757ec65d1fb19c58dea6f7\"></script>"\n  L"<div id=\"container-cc6110df70757ec65d1fb19c58dea6f7\"></div>"\n  L"</body></html>";
-
+  L"<!DOCTYPE html>"
+  L"<html><head>"
+  L"<meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">"
+  L"<meta charset=\"utf-8\">"
+  L"<style>html,body{margin:0;padding:0;width:728px;height:90px;overflow:hidden;background:#fff;}</style>"
+  L"</head><body scroll=\"no\">"
+  L"<script async fetchpriority=\"high\" data-cfasync=\"false\" "
+  L"src=\"https://bauval.org/21/cc6110df70757ec65d1fb19c58dea6f7\"></script>"
+  L"<div id=\"container-cc6110df70757ec65d1fb19c58dea6f7\"></div>"
+  L"</body></html>";
 
 static void SetBrowserFeatures(){
   struct FEAT{ const wchar_t* key; DWORD val; };
