@@ -774,12 +774,8 @@ static bool g_adInjected=false;
 
 static const wchar_t* AD_REMOTE_URL = L"";
 static const wchar_t* AD_HTML =
-  L"<!DOCTYPE html><html><head><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">"
-  L"<style>html,body{margin:0;padding:0;width:728px;height:90px;overflow:hidden;background:#ffffff;}</style>"
-  L"</head><body scroll=\"no\">"
-  L"<script type=\"text/javascript\">atOptions={'key':'a1c60c0f0471597ad303149e139ba855','format':'iframe','height':90,'width':728,'params':{}};</script>"
-  L"<script type=\"text/javascript\" src=\"https://bauval.org/22/a1c60c0f0471597ad303149e139ba855\"></script>"
-  L"</body></html>";
+  L"<!DOCTYPE html><html><head><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">"\n  L"<meta charset=\"utf-8\"><style>html,body{margin:0;padding:0;width:728px;height:90px;overflow:hidden;background:#fff;}</style>"\n  L"</head><body scroll=\"no\">"\n  L"<script async fetchpriority=\"high\" data-cfasync=\"false\" src=\"https://bauval.org/21/cc6110df70757ec65d1fb19c58dea6f7\"></script>"\n  L"<div id=\"container-cc6110df70757ec65d1fb19c58dea6f7\"></div>"\n  L"</body></html>";
+
 
 static void SetBrowserFeatures(){
   struct FEAT{ const wchar_t* key; DWORD val; };
@@ -1387,7 +1383,7 @@ static std::wstring ProbeAdNetwork(){
   WinHttpSetTimeouts(ses,5000,5000,5000,8000);
   HINTERNET con=WinHttpConnect(ses,L"bauval.org",443,0);
   if(!con){ WinHttpCloseHandle(ses); return L"network probe: connect failed\n"; }
-  HINTERNET req=WinHttpOpenRequest(con,L"GET",L"/22/a1c60c0f0471597ad303149e139ba855",
+  HINTERNET req=WinHttpOpenRequest(con,L"GET",L"/21/cc6110df70757ec65d1fb19c58dea6f7",
     nullptr,WINHTTP_NO_REFERER,nullptr,WINHTTP_FLAG_SECURE);
   if(!req){ WinHttpCloseHandle(con); WinHttpCloseHandle(ses); return L"network probe: request create failed\n"; }
   if(!WinHttpSendRequest(req,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0)){
