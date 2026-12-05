@@ -671,9 +671,9 @@ static HICON g_hIcon=nullptr; static HACCEL g_hAccel=nullptr;
 static int g_dpi=96,g_listTop=0;
 static RECT g_cardRects[4];
 static std::vector<int> g_rowMap;
-static const COLORREF C_BG1=RGB(15,23,42),C_BG2=RGB(30,41,59),C_INDIGO=RGB(79,70,229),
-  C_PINK=RGB(236,72,153),C_GREEN=RGB(22,163,74),C_BLUE=RGB(37,99,235),
-  C_PURPLE=RGB(124,58,237),C_AMBER=RGB(234,88,12),C_RED=RGB(220,38,38),C_TEAL=RGB(13,148,136);
+static const COLORREF C_BG1=RGB(15,23,42),C_BG2=RGB(30,41,59),C_INDIGO=RGB(29,78,216),
+  C_PINK=RGB(6,182,212),C_GREEN=RGB(22,163,74),C_BLUE=RGB(37,99,235),
+  C_PURPLE=RGB(15,118,110),C_AMBER=RGB(234,88,12),C_RED=RGB(220,38,38),C_TEAL=RGB(13,148,136);
 static int S(int x){ return MulDiv(x,g_dpi,96); }
 static HFONT MakeFont(int pt,bool bold){
   return CreateFontW(-MulDiv(pt,g_dpi,72),0,0,0,bold?FW_BOLD:FW_NORMAL,0,0,0,
@@ -1312,7 +1312,7 @@ static LRESULT CALLBACK ListProc(HWND h,UINT m,WPARAM w,LPARAM l){
       HGDIOBJ open_=SelectObject(mem,pen);
       HBRUSH brSel=CreateSolidBrush(C_INDIGO), brAlt=CreateSolidBrush(RGB(248,250,252)),
              brW=CreateSolidBrush(RGB(255,255,255)), brTot=CreateSolidBrush(RGB(254,243,199)),
-             brHdr=CreateSolidBrush(RGB(79,70,229));
+             brHdr=CreateSolidBrush(RGB(29,78,216));
       SetBkMode(mem,TRANSPARENT);
       const wchar_t* hdr[6]={L"DATE",L"NAME",L"AMOUNT",L"EXP",L"SWIPE / QR",L"CASH PAID"};
       int pad=S(6), vp=S(4);
@@ -1789,7 +1789,7 @@ static void PrintCurrent(HWND hwnd){
     HFONT pft=CreateFontW(-MulDiv(16,dpiY,72),0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,
       OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     HPEN pen=CreatePen(PS_SOLID,std::max(1,(int)scale),RGB(148,163,184));
-    HBRUSH brHdr=CreateSolidBrush(RGB(79,70,229)),brAlt=CreateSolidBrush(RGB(241,245,249)),
+    HBRUSH brHdr=CreateSolidBrush(RGB(29,78,216)),brAlt=CreateSolidBrush(RGB(241,245,249)),
       brW=CreateSolidBrush(RGB(255,255,255)),brTot=CreateSolidBrush(RGB(254,243,199));
     HGDIOBJ open_=SelectObject(dc,pen);
     const wchar_t* hdr[6]={L"DATE",L"NAME",L"AMOUNT",L"EXP",L"SWIPE",L"CASH PAID"};
@@ -1958,7 +1958,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
       RECT tr{S(70),S(12),W-S(220),S(46)};
       DrawTextW(dc,L"DAILY CASH ENTRY",-1,&tr,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
       SelectObject(dc,g_fontSmall);
-      SetTextColor(dc,RGB(224,231,255));
+      SetTextColor(dc,RGB(226,232,240));
       RECT sr{S(70),S(48),W-S(220),S(70)};
       DrawTextW(dc,L"Operator cash register - auto-saved to Excel",-1,&sr,DT_LEFT|DT_SINGLELINE);
       SelectObject(dc,g_fontB);
@@ -1976,7 +1976,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
         HGDIOBJ ob=SelectObject(dc,b),op=SelectObject(dc,p);
         RoundRect(dc,r.left,r.top,r.right,r.bottom,S(14),S(14));
         SelectObject(dc,ob); SelectObject(dc,op); DeleteObject(b); DeleteObject(p);
-        SelectObject(dc,g_fontSmall); SetTextColor(dc,RGB(235,240,255));
+        SelectObject(dc,g_fontSmall); SetTextColor(dc,RGB(241,245,249));
         RECT lr{r.left+S(14),r.top+S(10),r.right-S(10),r.top+S(28)};
         DrawTextW(dc,cl[i],-1,&lr,DT_LEFT|DT_SINGLELINE);
         SelectObject(dc,g_fontBig); SetTextColor(dc,RGB(255,255,255));
@@ -1984,7 +1984,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
         RECT vr{r.left+S(14),r.top+S(30),r.right-S(10),r.bottom-S(8)};
         DrawTextW(dc,v.c_str(),-1,&vr,DT_LEFT|DT_SINGLELINE|DT_END_ELLIPSIS);
       }
-      SelectObject(dc,g_fontB); SetTextColor(dc,RGB(224,231,255));
+      SelectObject(dc,g_fontB); SetTextColor(dc,RGB(226,232,240));
       std::wstring el=L"ENTRIES - "+ViewLabel();
       RECT er{S(16),g_listTop-S(26),W-S(16),g_listTop-S(6)};
       DrawTextW(dc,el.c_str(),-1,&er,DT_LEFT|DT_SINGLELINE);
