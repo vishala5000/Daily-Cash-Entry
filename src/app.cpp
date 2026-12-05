@@ -1081,7 +1081,7 @@ static bool TryInitWebView2(HWND host){
                 st->put_IsZoomControlEnabled(FALSE);
                 st->put_AreHostObjectsAllowed(FALSE);
                 st->put_IsWebMessageEnabled(FALSE);
-                st->put_UserAgent(L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0");
+
                 st->Release();
               }
               EventRegistrationToken tok;
