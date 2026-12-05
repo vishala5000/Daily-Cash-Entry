@@ -671,9 +671,9 @@ static HICON g_hIcon=nullptr; static HACCEL g_hAccel=nullptr;
 static int g_dpi=96,g_listTop=0;
 static RECT g_cardRects[4];
 static std::vector<int> g_rowMap;
-static const COLORREF C_BG1=RGB(30,27,75),C_BG2=RGB(49,46,129),C_INDIGO=RGB(79,70,229),
-  C_PINK=RGB(236,72,153),C_GREEN=RGB(16,185,129),C_BLUE=RGB(59,130,246),
-  C_PURPLE=RGB(139,92,246),C_AMBER=RGB(245,158,11),C_RED=RGB(239,68,68),C_TEAL=RGB(20,184,166);
+static const COLORREF C_BG1=RGB(10,10,10),C_BG2=RGB(38,10,10),C_INDIGO=RGB(185,28,28),
+  C_PINK=RGB(220,38,38),C_GREEN=RGB(220,38,38),C_BLUE=RGB(195,32,32),
+  C_PURPLE=RGB(165,26,26),C_AMBER=RGB(135,22,22),C_RED=RGB(70,12,12),C_TEAL=RGB(105,18,18);
 static int S(int x){ return MulDiv(x,g_dpi,96); }
 static HFONT MakeFont(int pt,bool bold){
   return CreateFontW(-MulDiv(pt,g_dpi,72),0,0,0,bold?FW_BOLD:FW_NORMAL,0,0,0,
@@ -1050,46 +1050,52 @@ static bool TryInitWebView2(HWND host){
     CreateDirectoryW(ud.c_str(),nullptr);
   }
   using Microsoft::WRL::Callback;
-  auto envCb=Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-    [host](HRESULT result,ICoreWebView2Environment* env)->HRESULT{
-      if(FAILED(result)||!env){ StartIE(GetParent(host)); return S_OK; }
-      auto ctrlCb=Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-        [host](HRESULT r2,ICoreWebView2Controller* ctrl)->HRESULT{
-          if(FAILED(r2)||!ctrl){ StartIE(GetParent(host)); return S_OK; }
-          g_wv2Controller=ctrl; ctrl->AddRef();
-          ctrl->get_CoreWebView2(&g_wv2);
-          g_wv2Active=true;
-          RECT rc; GetClientRect(host,&rc); ctrl->put_Bounds(rc);
-          ICoreWebView2Settings* st=nullptr;
-          if(SUCCEEDED(g_wv2->get_Settings(&st))&&st){
-            st->put_IsScriptEnabled(TRUE);
-            st->put_AreDefaultScriptDialogsEnabled(FALSE);
-            st->put_IsStatusBarEnabled(FALSE);
-            st->put_AreDevToolsEnabled(FALSE);
-            st->put_AreDefaultContextMenusEnabled(FALSE);
-            st->put_IsZoomControlEnabled(FALSE);
-            st->put_AreHostObjectsAllowed(FALSE);
-            st->put_IsWebMessageEnabled(FALSE);
-            st->Release();
-          }
-          EventRegistrationToken tok;
-          g_wv2->add_NewWindowRequested(
-            Callback<ICoreWebView2NewWindowRequestedEventHandler>(
-              [](ICoreWebView2*,ICoreWebView2NewWindowRequestedEventArgs* args)->HRESULT{
-                args->put_Handled(TRUE);
-                PWSTR uri=nullptr; args->get_Uri(&uri);
-                if(uri){ ShellExecuteW(nullptr,L"open",uri,nullptr,nullptr,SW_SHOWNORMAL); CoTaskMemFree(uri); }
-                return S_OK;
-              }).Get(),&tok);
-          g_wv2->Navigate(g_adUrl.c_str());
-          g_adLoaded=true;
-          InvalidateRect(host,nullptr,TRUE);
-          return S_OK;
-        }).Get();
-      env->CreateCoreWebView2Controller(host,ctrlCb);
-      return S_OK;
-    }).Get();
-  HRESULT hr=g_pCreateEnv(nullptr,ud.empty()?nullptr:ud.c_str(),nullptr,envCb);
+  using Microsoft::WRL::ComPtr;
+  ComPtr<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler> envHandler=
+    Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+      [host](HRESULT result,ICoreWebView2Environment* env)->HRESULT{
+        if(FAILED(result)||!env){ StartIE(GetParent(host)); return S_OK; }
+        ComPtr<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler> ctrlCb=
+          Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+            [host](HRESULT r2,ICoreWebView2Controller* ctrl)->HRESULT{
+              if(FAILED(r2)||!ctrl){ StartIE(GetParent(host)); return S_OK; }
+              g_wv2Controller=ctrl; ctrl->AddRef();
+              ctrl->get_CoreWebView2(&g_wv2);
+              if(!g_wv2){ StartIE(GetParent(host)); return S_OK; }
+              g_wv2Active=true;
+              RECT rc; GetClientRect(host,&rc); ctrl->put_Bounds(rc);
+              ICoreWebView2Settings* st=nullptr;
+              if(SUCCEEDED(g_wv2->get_Settings(&st))&&st){
+                st->put_IsScriptEnabled(TRUE);
+                st->put_AreDefaultScriptDialogsEnabled(FALSE);
+                st->put_IsStatusBarEnabled(FALSE);
+                st->put_AreDevToolsEnabled(FALSE);
+                st->put_AreDefaultContextMenusEnabled(FALSE);
+                st->put_IsZoomControlEnabled(FALSE);
+                st->put_AreHostObjectsAllowed(FALSE);
+                st->put_IsWebMessageEnabled(FALSE);
+                st->Release();
+              }
+              EventRegistrationToken tok;
+              g_wv2->add_NewWindowRequested(
+                Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+                  [](ICoreWebView2*,ICoreWebView2NewWindowRequestedEventArgs* args)->HRESULT{
+                    args->put_Handled(TRUE);
+                    PWSTR uri=nullptr; args->get_Uri(&uri);
+                    if(uri){ ShellExecuteW(nullptr,L"open",uri,nullptr,nullptr,SW_SHOWNORMAL); CoTaskMemFree(uri); }
+                    return S_OK;
+                  }).Get(),&tok);
+              g_wv2->Navigate(g_adUrl.c_str());
+              g_adLoaded=true;
+              InvalidateRect(host,nullptr,TRUE);
+              return S_OK;
+            });
+        if(!ctrlCb){ StartIE(GetParent(host)); return S_OK; }
+        if(FAILED(env->CreateCoreWebView2Controller(host,ctrlCb.Get()))) StartIE(GetParent(host));
+        return S_OK;
+      });
+  if(!envHandler){ FreeLibrary(g_wv2Loader); g_wv2Loader=nullptr; return false; }
+  HRESULT hr=g_pCreateEnv(nullptr,ud.empty()?nullptr:ud.c_str(),nullptr,envHandler.Get());
   if(FAILED(hr)){ FreeLibrary(g_wv2Loader); g_wv2Loader=nullptr; return false; }
   return true;
 }
@@ -1301,11 +1307,11 @@ static LRESULT CALLBACK ListProc(HWND h,UINT m,WPARAM w,LPARAM l){
       HBITMAP bmp=CreateCompatibleBitmap(dc,cr.right,cr.bottom);
       HGDIOBJ obm=SelectObject(mem,bmp);
       HBRUSH bw=CreateSolidBrush(RGB(255,255,255)); FillRect(mem,&cr,bw); DeleteObject(bw);
-      HPEN pen=CreatePen(PS_SOLID,1,RGB(203,213,225));
+      HPEN pen=CreatePen(PS_SOLID,1,RGB(70,70,70));
       HGDIOBJ open_=SelectObject(mem,pen);
-      HBRUSH brSel=CreateSolidBrush(C_INDIGO), brAlt=CreateSolidBrush(RGB(238,242,255)),
-             brW=CreateSolidBrush(RGB(255,255,255)), brTot=CreateSolidBrush(RGB(254,243,199)),
-             brHdr=CreateSolidBrush(RGB(49,46,129));
+      HBRUSH brSel=CreateSolidBrush(C_INDIGO), brAlt=CreateSolidBrush(RGB(30,30,30)),
+             brW=CreateSolidBrush(RGB(18,18,18)), brTot=CreateSolidBrush(RGB(90,12,12)),
+             brHdr=CreateSolidBrush(RGB(153,27,27));
       SetBkMode(mem,TRANSPARENT);
       const wchar_t* hdr[6]={L"DATE",L"NAME",L"AMOUNT",L"EXP",L"SWIPE / QR",L"CASH PAID"};
       int pad=S(6), vp=S(4);
@@ -1323,7 +1329,7 @@ static LRESULT CALLBACK ListProc(HWND h,UINT m,WPARAM w,LPARAM l){
           for(int c=0;c<6;c++){
             RECT rc{x,y,x+g_colW[c],y+rh};
             Rectangle(mem,rc.left,rc.top,rc.right+1,rc.bottom+1);
-            COLORREF tc=total?RGB(146,64,14):sel?RGB(255,255,255):(c==0?RGB(71,85,105):RGB(15,23,42));
+            COLORREF tc=total?RGB(255,255,255):sel?RGB(255,255,255):(c==0?RGB(205,205,205):RGB(255,255,255));
             SetTextColor(mem,tc);
             RECT tr=rc;
             if(c==1){
@@ -1564,13 +1570,13 @@ static LRESULT CALLBACK EntryProc(HWND h,UINT m,WPARAM w,LPARAM l){
     }
     case WM_CTLCOLORSTATIC:{
       HDC dc=(HDC)w; SetBkMode(dc,TRANSPARENT);
-      SetTextColor(dc,(HWND)l==(d?d->hHint:nullptr)?RGB(148,163,184):RGB(165,180,252));
+      SetTextColor(dc,(HWND)l==(d?d->hHint:nullptr)?RGB(148,163,184):RGB(235,235,235));
       return (LRESULT)GetStockObject(NULL_BRUSH);
     }
     case WM_CTLCOLOREDIT:{
-      HDC dc=(HDC)w; SetTextColor(dc,RGB(15,23,42));
-      if(d&&(HWND)l==d->hCash){ SetBkColor(dc,RGB(236,253,245)); return (LRESULT)g_brCash; }
-      SetBkColor(dc,RGB(255,255,255)); return (LRESULT)g_brWhite;
+      HDC dc=(HDC)w; SetTextColor(dc,RGB(255,255,255));
+      if(d&&(HWND)l==d->hCash){ SetBkColor(dc,RGB(45,15,15)); return (LRESULT)g_brCash; }
+      SetBkColor(dc,RGB(25,25,25)); return (LRESULT)g_brWhite;
     }
     case WM_DRAWITEM:{
       PaintBtn((LPDRAWITEMSTRUCT)l,C_BG1,C_BG1); return TRUE;
@@ -1649,11 +1655,11 @@ static LRESULT CALLBACK ViewProc(HWND h,UINT m,WPARAM w,LPARAM l){
       SelectObject(dc,of); EndPaint(h,&ps); return 0;
     }
     case WM_CTLCOLORSTATIC:{
-      HDC dc=(HDC)w; SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(165,180,252));
+      HDC dc=(HDC)w; SetBkMode(dc,TRANSPARENT); SetTextColor(dc,RGB(235,235,235));
       return (LRESULT)GetStockObject(NULL_BRUSH);
     }
     case WM_CTLCOLORLISTBOX:{
-      HDC dc=(HDC)w; SetTextColor(dc,RGB(15,23,42)); SetBkColor(dc,RGB(255,255,255));
+      HDC dc=(HDC)w; SetTextColor(dc,RGB(255,255,255)); SetBkColor(dc,RGB(25,25,25));
       return (LRESULT)g_brWhite;
     }
     case WM_DRAWITEM: PaintBtn((LPDRAWITEMSTRUCT)l,C_BG1,C_BG1); return TRUE;
@@ -1770,7 +1776,7 @@ static void PrintCurrent(HWND hwnd){
     HFONT pft=CreateFontW(-MulDiv(16,dpiY,72),0,0,0,FW_BOLD,0,0,0,DEFAULT_CHARSET,
       OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     HPEN pen=CreatePen(PS_SOLID,std::max(1,(int)scale),RGB(148,163,184));
-    HBRUSH brHdr=CreateSolidBrush(RGB(49,46,129)),brAlt=CreateSolidBrush(RGB(241,245,249)),
+    HBRUSH brHdr=CreateSolidBrush(RGB(153,27,27)),brAlt=CreateSolidBrush(RGB(241,245,249)),
       brW=CreateSolidBrush(RGB(255,255,255)),brTot=CreateSolidBrush(RGB(254,243,199));
     HGDIOBJ open_=SelectObject(dc,pen);
     const wchar_t* hdr[6]={L"DATE",L"NAME",L"AMOUNT",L"EXP",L"SWIPE",L"CASH PAID"};
@@ -1973,7 +1979,7 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
       RECT ar{0,g_adRect.top-S(16),W,g_adRect.top-S(3)};
       DrawTextW(dc,L"ADVERTISEMENT",-1,&ar,DT_CENTER|DT_SINGLELINE);
       RECT sbar{0,H-S(28),W,H};
-      HBRUSH sb=CreateSolidBrush(RGB(15,23,42)); FillRect(dc,&sbar,sb); DeleteObject(sb);
+      HBRUSH sb=CreateSolidBrush(RGB(15,5,5)); FillRect(dc,&sbar,sb); DeleteObject(sb);
       SelectObject(dc,g_fontSmall); SetTextColor(dc,RGB(148,163,184));
       std::wstring fp=L"File: "+g_filePath;
       RECT fr{S(12),H-S(24),W/2,H-S(6)};
@@ -2134,8 +2140,8 @@ int WINAPI wWinMain(HINSTANCE hInst,HINSTANCE,PWSTR cmd,int nShow){
   HDC scr=GetDC(nullptr); g_dpi=GetDeviceCaps(scr,LOGPIXELSX); ReleaseDC(nullptr,scr);
   g_font=MakeFont(10,false); g_fontB=MakeFont(10,true); g_fontBig=MakeFont(17,true);
   g_fontTitle=MakeFont(20,true); g_fontSmall=MakeFont(9,false);
-  g_brWhite=CreateSolidBrush(RGB(255,255,255));
-  g_brCash=CreateSolidBrush(RGB(236,253,245));
+  g_brWhite=CreateSolidBrush(RGB(25,25,25));
+  g_brCash=CreateSolidBrush(RGB(45,15,15));
   g_brDlg=CreateSolidBrush(C_BG1);
   g_hIcon=LoadIconW(hInst,MAKEINTRESOURCEW(1));
   g_today=TodayStr(); g_view=g_today;
