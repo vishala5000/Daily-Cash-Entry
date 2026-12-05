@@ -3,7 +3,7 @@ import sys, struct
 ALLOW = {
     "kernel32.dll","user32.dll","gdi32.dll","comctl32.dll","comdlg32.dll",
     "shell32.dll","shlwapi.dll","msimg32.dll","winspool.drv","ole32.dll",
-    "oleaut32.dll","oleacc.dll","urlmon.dll","wininet.dll","ws2_32.dll",
+    "oleaut32.dll","oleacc.dll","urlmon.dll","wininet.dll","winhttp.dll","ws2_32.dll",
     "advapi32.dll","crypt32.dll","version.dll","imm32.dll","winmm.dll","msvcrt.dll",
 }
 BAD_PREFIX = ("api-ms-win-","vcruntime","msvcp","ucrtbase","msvcr1","msvcr2","concrt","webview2")
