@@ -772,7 +772,7 @@ static int g_adTries=0;
 static bool g_adLoaded=false;
 static bool g_adInjected=false;
 
-static const wchar_t* AD_REMOTE_URL = L"https://vishala5000.github.io/daily-cash-entry/ad.html";
+static const wchar_t* AD_REMOTE_URL = L"";
 static const wchar_t* AD_HTML =
   L"<!DOCTYPE html><html><head><meta http-equiv=\"X-UA-Compatible\" content=\"IE=edge\">"
   L"<style>html,body{margin:0;padding:0;width:728px;height:90px;overflow:hidden;background:#ffffff;}</style>"
@@ -1086,7 +1086,7 @@ static bool TryInitWebView2(HWND host){
                     if(uri){ ShellExecuteW(nullptr,L"open",uri,nullptr,nullptr,SW_SHOWNORMAL); CoTaskMemFree(uri); }
                     return S_OK;
                   }).Get(),&tok);
-              g_wv2->Navigate((AD_REMOTE_URL&&AD_REMOTE_URL[0])?AD_REMOTE_URL:g_adUrl.c_str());
+              g_wv2->Navigate(g_adUrl.c_str());
               g_adLoaded=true;
               InvalidateRect(host,nullptr,TRUE);
               return S_OK;
@@ -1125,7 +1125,7 @@ static void StartIE(HWND parent){
       cpc->Release();
     }
     VARIANT u,f,t,tn,pn; VariantInit(&u); VariantInit(&f); VariantInit(&t); VariantInit(&tn); VariantInit(&pn);
-    u.vt=VT_BSTR; u.bstrVal=SysAllocString((AD_REMOTE_URL&&AD_REMOTE_URL[0])?AD_REMOTE_URL:g_adUrl.c_str());
+    u.vt=VT_BSTR; u.bstrVal=SysAllocString(g_adUrl.c_str());
     g_pBrowser->Navigate2(&u,&f,&t,&tn,&pn);
     SysFreeString(u.bstrVal);
     SetTimer(parent,2,600,nullptr);
