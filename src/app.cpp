@@ -1441,41 +1441,65 @@ static void Layout(HWND hwnd){
   if(!g_hList) return;
   RECT cr; GetClientRect(hwnd,&cr);
   int W=cr.right,H=cr.bottom;
+  if(W<=0||H<=0) return;
   int M=S(16);
+
+  // toolbar: equal-width buttons, always centered, auto adjusts to width
   HWND tb[6]; int n=0;
   for(int i=0;i<6;i++) if(g_btn[i]&&IsWindowVisible(g_btn[i])) tb[n++]=g_btn[i];
   int gap=S(10), btnH=S(40), btnY=S(98);
   if(n>0){
     int totalGap=(n-1)*gap;
     int bw=(W-2*M-totalGap)/n;
-    int minW=S(104), maxW=S(230);
+    int minW=S(104), maxW=S(240);
     if(bw<minW) bw=minW;
     if(bw>maxW) bw=maxW;
     int rowW=n*bw+totalGap;
     int x=(rowW<W)?((W-rowW)/2):M;
     for(int i=0;i<n;i++){ MoveWindow(tb[i],x,btnY,bw,btnH,TRUE); x+=bw+gap; }
   }
+
+  // cards: exact full-width distribution, no rounding gaps
   int cardY=btnY+btnH+S(14);
   int cardH=S(78);
   int cgap=S(12);
-  int cw=(W-2*M-3*cgap)/4;
-  for(int i=0;i<4;i++){ int l=M+i*(cw+cgap); g_cardRects[i]={l,cardY,l+cw,cardY+cardH}; }
+  int cardspace=W-2*M-3*cgap;
+  if(cardspace<S(320)) cardspace=S(320);
+  int cw=cardspace/4;
+  int rem=cardspace%4;
+  int cx=M;
+  for(int i=0;i<4;i++){
+    int width=cw+(i<rem?1:0);
+    g_cardRects[i]={cx,cardY,cx+width,cardY+cardH};
+    cx+=width+cgap;
+  }
+
+  // list + ad + status, anchored top/bottom so resize never overlaps
   g_listTop=cardY+cardH+S(34);
   int statusH=S(28);
   int adY=H-statusH-S(10)-AD_H;
+  if(adY<S(0)) adY=0;
   int adX=(W-AD_W)/2; if(adX<M) adX=M;
   g_adRect={adX,adY,adX+AD_W,adY+AD_H};
   if(g_hAdHost) MoveWindow(g_hAdHost,adX,adY,AD_W,AD_H,TRUE);
   if(g_wv2Controller){ RECT rc; GetClientRect(g_hAdHost,&rc); g_wv2Controller->put_Bounds(rc); }
+
   int lw=W-2*M;
+  if(lw<S(320)) lw=S(320);
   int lh=adY-S(24)-g_listTop;
-  if(lh<S(80)) lh=S(80);
+  if(lh<S(60)) lh=S(60);
   MoveWindow(g_hList,M,g_listTop,lw,lh,TRUE);
+
+  // columns always sum exactly to list width
   const int pct[6]={13,27,15,12,15,18};
-  int used=0;
-  for(int i=0;i<6;i++){ g_colW[i]=MulDiv(lw,pct[i],100); used+=g_colW[i]; }
-  g_colW[1]+=lw-used;
+  int usedX=0;
+  for(int i=0;i<6;i++){
+    if(i==5) g_colW[i]=lw-usedX;
+    else{ g_colW[i]=MulDiv(lw,pct[i],100); usedX+=g_colW[i]; }
+  }
+
   ListRebuild();
+  InvalidateRect(hwnd,nullptr,FALSE);
 }
 
 static void RefreshList(HWND hwnd){
@@ -1939,7 +1963,9 @@ static LRESULT CALLBACK MainProc(HWND h,UINT m,WPARAM w,LPARAM l){
     case WM_SIZE: Layout(h); return 0;
     case WM_GETMINMAXINFO:{
       MINMAXINFO* mm=(MINMAXINFO*)l;
-      mm->ptMinTrackSize.x=S(900); mm->ptMinTrackSize.y=S(720);
+      int minH=S(98)+S(40)+S(14)+S(78)+S(34)+S(80)+S(24)+AD_H+S(10)+S(28);
+      mm->ptMinTrackSize.x=S(900);
+      mm->ptMinTrackSize.y=minH;
       return 0;
     }
     case WM_ERASEBKGND:{
